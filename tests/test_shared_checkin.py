@@ -149,6 +149,28 @@ class SharedCheckinTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.events[-1]['code'], 130)
         self.assertEqual(self.client.sent_count, 0)
 
+    async def test_packet_claim_during_retry_wait_and_after_cancellation(self):
+        self.config['telegram']['users'][0]['checkin_retry'] = {'mode':'until_success','count':0,'interval':30}
+        attempted = asyncio.Event()
+        async def fail(item, bot):
+            item.result = '❌ 失败'
+            item.done = True
+            attempted.set()
+            return False
+        with patch.object(allinone, 'run_signer_once', side_effect=fail):
+            self.start()
+            await asyncio.wait_for(attempted.wait(), 2)
+            await settle()
+            self.assertTrue(any('第 1 次重试' in event.get('text','') for event in self.events))
+            await self.packet(40)
+            self.assertEqual(len(self.client.calls), 1)
+            task = self.control.jobs['shared_run_001']['task']
+            self.control.dispatch({'type':'cancel_checkin','id':'shared_run_001'})
+            await asyncio.wait_for(task, 2)
+            self.assertEqual(self.events[-1]['code'], 130)
+            await self.packet(50)
+            self.assertEqual(len(self.client.calls), 2)
+
 
 class SharedControlPipeTests(unittest.TestCase):
     def test_actual_stdin_protocol_logs_cancellation_and_parent_exit(self):

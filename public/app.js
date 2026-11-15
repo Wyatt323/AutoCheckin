@@ -330,6 +330,7 @@ function renderCheckinStatus() {
 function checkinSettingsSignature(user) {
   return JSON.stringify({
     folder: user.botSource ? user.botSource === 'folder' : Boolean(user.dialogFolder),
+    retry: user.checkinRetry || {mode:'limited',count:0,interval:30},
     schedules: (user.checkinSchedules || []).map(rule => [rule.id, rule.enabled !== false]),
     bots: (user.bots || []).map(bot => [bot.name, Boolean(bot.schedule?.enabled)])
   });
@@ -933,6 +934,15 @@ document.addEventListener('click', event => {
   }
 });
 document.addEventListener('change', event => {
+  if (event.target.matches('[data-checkin-retry]')) {
+    readEditors();
+    const card = event.target.closest('.checkin-retry-settings');
+    const unlimited = card.querySelector('[data-checkin-retry="mode"]').value === 'until_success';
+    card.querySelector('[data-retry-count-field]').hidden = unlimited;
+    card.querySelector('[data-retry-unlimited-note]').hidden = !unlimited;
+    renderCheckinStatus();
+    return;
+  }
   if (event.target.matches('[data-bot-source]')) { readEditors(); renderConfig(); queueMicrotask(() => document.querySelector('[data-bot-source] + .ui-select-trigger')?.focus()); return; }
   if (event.target.matches('[data-bot-schedule-enabled]')) {
     const input = event.target.closest('tr').querySelector('[data-bot-schedule-time]');

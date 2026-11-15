@@ -14,6 +14,7 @@ import os
 import sys
 import io
 import threading
+import time
 import datetime
 from pathlib import Path
 from telethon import TelegramClient, events, functions
@@ -34,9 +35,6 @@ from PIL import Image, ImageFilter, ImageEnhance
 DATA_DIR = Path(os.environ.get("AUTOCHECKIN_DATA_DIR") or Path(__file__).resolve().parent)
 # 单个 Bot 内部重试阈值：计数加 1 后达到此值即停止，设为 2 时最多追加重试 1 次。
 MAX_RETRY = 2
-# 批量签到总轮数上限（含首轮）；0 或 1 均只运行首轮，不再追加运行失败的 Bot。
-# 达到上限且仍有失败时结束当前账号，继续处理后续用户账号。
-MAX_FAILED_ROUNDS = 0
 # 图片验证码的预期字符数，用于截取和校验 OCR 识别结果。
 CAPTCHA_LENGTH = 4
 # 相邻 Bot 之间随机等待时间的下限和上限，单位：秒。
@@ -117,6 +115,7 @@ def load_config(file_path=None):
             "dialog_folder": user.get("dialog_folder", legacy_dialog_folder),
             "bot_schedules": user.get("bot_schedules", {}),
             "bot_notes": user.get("bot_notes", {}) if has_own_bots else config.get("bot_notes", {}),
+            "checkin_retry": user.get("checkin_retry", {}),
         })
 
     return ai_model, ai_providers, normalized_users
@@ -226,13 +225,11 @@ def extract_poem_answers(poem_line, completed_text, blanks):
 
 def parse_ai_answers(result, poem_line, blanks, available_buttons=None):
     answers = extract_poem_answers(poem_line, result, blanks)
-    if answers:
+    if answers and (not available_buttons or all(ch in available_buttons for ch in answers)):
         return answers
 
     chars = re.findall(r'[\u4e00-\u9fff]', result or '')
-    if available_buttons:
-        chars = [c for c in chars if c in available_buttons]
-    if len(chars) == blanks:
+    if len(chars) == blanks and (not available_buttons or all(ch in available_buttons for ch in chars)):
         return chars
 
     return None
@@ -244,7 +241,7 @@ def solve_poem_ai(text, ai_client, ai_model, available_buttons=None):
         return None
     blanks = poem_line.count('░')
 
-    source_match = re.search(r'出自[：:]\s*(.+?)[。.\n]', text)
+    source_match = re.search(r'出自[：:]\s*(.+?)(?:[。.\n]|$)', text)
     source = source_match.group(1).strip() if source_match else "未知出处"
 
     if available_buttons:
@@ -255,7 +252,7 @@ def solve_poem_ai(text, ai_client, ai_model, available_buttons=None):
             f"出处：{source}\n\n"
             f"可用的按钮有：{btn_str}\n\n"
             f"必须先找到与残缺句完全匹配的完整诗句。"
-            f"只输出完整诗句，不要解释，不要输出按钮列表。"
+            f"只输出 {blanks} 个空缺的答案，按顺序使用 JSON 字符串数组，每项一个汉字。不要输出完整诗句或解释。"
         )
     else:
         prompt = (
@@ -268,12 +265,23 @@ def solve_poem_ai(text, ai_client, ai_model, available_buttons=None):
             model=ai_model,
             messages=[{"role": "user", "content": prompt}],
             temperature=0,
-            max_tokens=100,
+            max_tokens=512,
         )
-        result = resp.choices[0].message.content.strip()
+        choices = getattr(resp, 'choices', None) or []
+        choice = choices[0] if choices else None
+        content = getattr(getattr(choice, 'message', None), 'content', None)
+        reason = getattr(choice, 'finish_reason', None)
+        if not isinstance(content, str) or not content.strip():
+            print(f"  ⚠️ AI返回空内容（结束原因：{reason or '未提供'}），本次未获得有效答案")
+            return None
+        if reason == 'length':
+            print("  ⚠️ AI输出被截断，本次不使用不完整答案")
+            return None
+        result = content.strip()
         print(f"  🧠 AI返回: {result}")
         answers = parse_ai_answers(result, poem_line, blanks, available_buttons)
         if not answers:
+            print("  ⚠️ AI答案不完整或不匹配题目和可用按钮")
             return None
         return answers
     except Exception as e:
@@ -320,6 +328,7 @@ class BotSigner:
         self.result = None
         self.clicked_sign_button = False
         self.saw_response = False
+        self.retry_after = 0
 
     def is_success(self):
         return self.result in ("✅ 已签到", "🎉 签到成功")
@@ -461,6 +470,7 @@ class BotSigner:
         if self.verifying:
             return
         self.verifying = True
+        attempt_started_at = self.attempt_started_at
         try:
             btn_map = await self.wait_poem_buttons(event)
             if not btn_map:
@@ -468,13 +478,13 @@ class BotSigner:
                 await self.retry_run()
                 return
 
-            available = list(btn_map.keys())
+            available = [label for label in btn_map if re.fullmatch(r'[\u4e00-\u9fff]', label)]
             print(f"  🤖 AI解析诗句 (可用按钮: {', '.join(available)})")
             answers = await asyncio.to_thread(
                 solve_poem_ai_with_fallback, text, self.ai_clients, self.ai_model,
                 available_buttons=available,
             )
-            if self.done or not self.active:
+            if self.done or not self.active or self.attempt_started_at != attempt_started_at:
                 return
             if not answers:
                 print(f"  ❌ AI未能解析诗句")
@@ -490,7 +500,7 @@ class BotSigner:
 
             for idx, ch in enumerate(answers):
                 await asyncio.sleep(1.5)
-                if self.done or not self.active:
+                if self.done or not self.active or self.attempt_started_at != attempt_started_at:
                     return
                 try:
                     fresh = await self.client.get_messages(self.bot, ids=event.message.id)
@@ -512,6 +522,7 @@ class BotSigner:
                     await btn_map[ch].click()
                 except Exception as e:
                     print(f"  ❌ 点击失败: {e}")
+                    self.defer_retry(e)
                     await self.retry_run()
                     return
 
@@ -526,19 +537,25 @@ class BotSigner:
         self.retry += 1
         self.verifying = False
         if self.retry >= MAX_RETRY:
-            print(f"  ❌ 超过最大重试次数")
+            print("  ❌ 本轮验证重试次数已用尽，交由账号失败重试设置处理")
             self.result = "❌ 失败"
             self.done = True
             self.retrying = False
             return
-        print(f"  🔁 重试 {self.retry}/{MAX_RETRY}")
+        print(f"  🔁 本轮验证重试 {self.retry}/{max(0, MAX_RETRY - 1)}")
+        attempt_started_at = self.attempt_started_at
         try:
-            await asyncio.sleep(random.uniform(1, 3))
-            if self.done or not self.active or await self.check_recent_result():
+            await asyncio.sleep(max(random.uniform(1, 3), self.retry_after - time.monotonic()))
+            if self.done or not self.active or self.attempt_started_at != attempt_started_at or await self.check_recent_result():
                 return
             await self.start()
         finally:
             self.retrying = False
+
+    def defer_retry(self, error):
+        seconds = getattr(error, 'seconds', None)
+        if isinstance(seconds, (int, float)) and seconds > 0:
+            self.retry_after = max(self.retry_after, time.monotonic() + seconds + 1)
 
     async def start(self):
         print(f"\n🚀 开始处理 {self.bot}")
@@ -573,6 +590,7 @@ async def run_signer_once(signer, bot, timeout=120):
         return signer.is_success()
     except Exception as error:
         print(f"  ❌ {bot} 签到失败: {error}")
+        signer.defer_retry(error)
         signer.result = "❌ 失败"
         signer.done = True
         return False
@@ -848,8 +866,8 @@ async def run_user(user, ai_model, ai_clients, bots, bot_commands, dialog_folder
             independent = {bot.lstrip('@').lower(): rule for bot, rule in user.get('bot_schedules', {}).items() if rule.get('enabled')}
             independent_skipped = [bot for bot in account_bots if bot.lstrip('@').lower() in independent]
             for bot in independent_skipped:
-                time = independent[bot.lstrip('@').lower()].get('time', '未设置')
-                print(f"⏱ {bot} 已启用独立定时（每天 {time}，北京时间），跳过账号整体计划；手动签到仍可执行")
+                independent_time = independent[bot.lstrip('@').lower()].get('time', '未设置')
+                print(f"⏱ {bot} 已启用独立定时（每天 {independent_time}，北京时间），跳过账号整体计划；手动签到仍可执行")
             account_bots = [bot for bot in account_bots if bot not in independent_skipped]
         signers.update({bot: BotSigner(client, ai_clients, ai_model, bot, bot_commands.get(bot)) for bot in account_bots})
         print(f"配置 {len(bots)} 个Bot，当前账号可签到 {len(account_bots)} 个Bot")
@@ -864,6 +882,17 @@ async def run_user(user, ai_model, ai_clients, bots, bot_commands, dialog_folder
             return True
 
         active_bots = account_bots
+        policy = user.get('checkin_retry') or {}
+        retry_mode = policy.get('mode', 'limited')
+        retry_count = policy.get('count', 0)
+        retry_interval = policy.get('interval', 30)
+        if retry_mode not in ('limited', 'until_success'):
+            raise ValueError('签到重试模式无效')
+        if type(retry_count) is not int or not 0 <= retry_count <= 100:
+            raise ValueError('签到追加重试次数应为 0–100 的整数')
+        if type(retry_interval) is not int or not 5 <= retry_interval <= 3600:
+            raise ValueError('签到重试间隔应为 5–3600 秒的整数')
+        print('失败重试：' + ('持续重试直到成功，可手动停止' if retry_mode == 'until_success' else f'最多追加 {retry_count} 次') + f' · 间隔 {retry_interval} 秒')
         pending_bots = list(active_bots)
         round_no = 1
         stopped_by_limit = False
@@ -892,13 +921,16 @@ async def run_user(user, ai_model, ai_clients, bots, bot_commands, dialog_folder
 
             if failed_bots:
                 print(f"\n⚠️ 本轮未成功Bot: {', '.join(failed_bots)}")
-                if round_no >= MAX_FAILED_ROUNDS:
-                    print(f"❌ 已重试 {MAX_FAILED_ROUNDS} 轮仍未成功，结束当前账号")
+                if retry_mode == 'limited' and round_no - 1 >= retry_count:
+                    print(f"❌ 已追加重试 {round_no - 1} 次，达到设置上限，结束当前账号")
                     for bot in failed_bots:
                         signers[bot].result = signers[bot].result or "❌ 重试失败"
                     stopped_by_limit = True
                     break
-                print(f"🔁 将再次运行未成功的Bot，最多重试 {MAX_FAILED_ROUNDS} 轮")
+                delay = max(retry_interval, *(signers[bot].retry_after - time.monotonic() for bot in failed_bots))
+                limit = '直到成功' if retry_mode == 'until_success' else f'上限 {retry_count} 次'
+                print(f"🔁 等待 {delay:.0f} 秒后，第 {round_no} 次重试未成功的 Bot（{limit}）")
+                await asyncio.sleep(delay)
 
             pending_bots = failed_bots
             round_no += 1

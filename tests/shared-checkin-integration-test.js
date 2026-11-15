@@ -35,6 +35,7 @@ def complete(command,code):
         result(id,dict(type='finished',code=code))
 def heartbeat():
     while not stopped.wait(0.1):
+        emit(dict(type='health',source='automation',status='running'))
         emit(dict(type='health',account='Labubu',source='automation',status='online'))
         emit(dict(type='log',category='red_packet',account='Labubu',ruleId='shared_packet_rule',state='running',message='offline packet listener remains active'))
 emit(dict(type='ready',checkinAccounts=['Labubu'],message='offline listener'))
@@ -85,9 +86,18 @@ finally: stopped.set()
     const completed=(await records()).find(run=>run.id===batch.id);
     assert.equal(completed.exitCode,0);assert.deepEqual(completed.botResults.map(bot=>bot.account).sort(),['Labubu','other']);
     assert.equal(completed.accountStates.Labubu,'completed');assert.equal(completed.accountStates.other,'completed');
+    assert.ok(!completed.lines.some(line=>line.text.includes('"type":"health"') || line.text.includes('"type": "health"')),'global listener health telemetry never appears as checkin text');
     assert.equal((await state()).automation.startedAt,initialStart);
     assert.ok(!(await packets()).some(run=>run.lines.some(line=>line.text.includes('offline shared signer'))),'shared signer logs stay in checkin history');
+    // Normalize legacy data once before checking a policy-only save.
+    assert.equal((await request('/api/config',admin,(await state()).config)).status,200);
+    await wait(async()=> (await state()).automation.status==='running');
+    const retryStart=(await state()).automation.startedAt,listenerStarts=fs.readFileSync(path.join(root,'listener-starts.txt'),'utf8');
     const config=(await state()).config;
+    config.users.find(user=>user.session==='Labubu').checkinRetry={mode:'until_success',count:0,interval:30};
+    assert.equal((await request('/api/config',admin,config)).status,200);
+    assert.equal((await state()).automation.startedAt,retryStart,'saving only checkin retries keeps the listener connected');
+    assert.equal(fs.readFileSync(path.join(root,'listener-starts.txt'),'utf8'),listenerStarts,'retry settings never spawn a replacement listener');
     const due=new Date(Date.now()+28800000+20000).toISOString().slice(11,19);
     config.users.find(user=>user.session==='Labubu').bots[0].schedule={enabled:true,time:due};
     assert.equal((await request('/api/config',admin,config)).status,200);

@@ -61,6 +61,9 @@ async function main() {
     state.config.users[0].bots[0].mode = 'command';
     state.config.users[0].bots[0].command = '/checkin';
     state.config.users[0].bots[0].schedule = {enabled:true,time:'09:30:27'};
+    assert.deepEqual(state.config.users[0].checkinRetry,{mode:'limited',count:0,interval:30});
+    state.config.users[0].checkinRetry = {mode:'limited',count:3,interval:45};
+    state.config.users[1].checkinRetry = {mode:'until_success',count:0,interval:60};
     state.config.users[1].bots = [{ name:'@another_bot', mode:'button', command:'/sign', note:'第二账号专属' }];
     state.config.users[0].checkinSchedules.push({ id:'checkin_test_001', enabled:true, repeat:'daily', time:'09:30' });
     state.config.users[1].checkinSchedules.push({ id:'checkin_test_002', enabled:false, repeat:'once', time:'2027-01-02T10:15' });
@@ -71,6 +74,8 @@ async function main() {
     const persisted = JSON.parse(fs.readFileSync(path.join(directory, 'config.json'), 'utf8'));
     assert.equal(persisted.telegram.users[0].bot_notes['@example_bot'], '每日签到站点 ,} ,] "quoted"');
     assert.equal(persisted.telegram.users[0].bot_schedules['@example_bot'].time,'09:30:27');
+    assert.deepEqual(persisted.telegram.users[0].checkin_retry,{mode:'limited',count:3,interval:45});
+    assert.deepEqual(persisted.telegram.users[1].checkin_retry,{mode:'until_success',count:0,interval:60});
     assert.deepEqual(persisted.telegram.users[0].bot_groups.command, [{ bot: '@example_bot', command: '/checkin' }]);
     assert.deepEqual(persisted.telegram.users[1].bot_groups.button, ['@another_bot']);
     assert.equal(persisted.bot_groups, undefined);
@@ -84,6 +89,11 @@ async function main() {
     assert.equal(persisted.telegram.users[0].checkin_schedules[0].time, '09:30');
     assert.equal(persisted.telegram.users[1].checkin_schedules[0].enabled, false);
     const refreshed = await (await fetch(`${base}/api/state`)).json();
+    assert.deepEqual(refreshed.config.users[0].checkinRetry,{mode:'limited',count:3,interval:45});
+    for(const retry of [null,[],{mode:'wrong',count:0,interval:30},{mode:'limited',count:-1,interval:30},{mode:'limited',count:101,interval:30},{mode:'limited',count:1.5,interval:30},{mode:'limited',count:0,interval:0},{mode:'limited',count:0,interval:3601}]) {
+      const invalidRetry=structuredClone(refreshed.config);invalidRetry.users[0].checkinRetry=retry;
+      assert.equal((await fetch(`${base}/api/config`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(invalidRetry)})).status,400);
+    }
     assert.equal(refreshed.config.users[0].bots[0].note, '每日签到站点 ,} ,] "quoted"');
     assert.equal(refreshed.config.users[0].bots[0].schedule.time,'09:30:27');
     assert.equal(refreshed.config.users[1].bots[0].name, '@another_bot');

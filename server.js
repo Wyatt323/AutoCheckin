@@ -13,6 +13,7 @@ const { createScheduler } = require('./checkin_scheduler');
 const { createLoginController } = require('./login');
 const { resolveCredentials, credentialText } = require('./telegram_credentials');
 const { createHash, randomUUID } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 
 const ROOT = __dirname;
 const DATA_ROOT = path.resolve(process.env.AUTOCHECKIN_DATA_DIR || ROOT);
@@ -175,6 +176,7 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
         dialogFolder: user.dialog_folder ?? telegram.dialog_folder ?? '',
         bots: parseBots(('bots' in user || 'bot_groups' in user) ? user : config, user.bot_notes || config.bot_notes || {}).map(bot => ({ ...bot, schedule:user.bot_schedules?.[bot.name] || { enabled:false, time:'09:00' } })),
         discoveredBots: Object.values(readDiscovery(user.session || user.name)).sort((a,b) => String(a.bot).localeCompare(String(b.bot))),
+        checkinRetry: user.checkin_retry || {mode:'limited',count:0,interval:30},
         checkinSchedules: Array.isArray(user.checkin_schedules) ? user.checkin_schedules : []
       })),
       automations: {
@@ -371,7 +373,11 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
       if (proxyId && !systemSettings.read().proxies.some(p=>p.id===proxyId)) throw Error(`账号 ${name} 的出口代理不存在，请重新选择`);
       if (item.botSource === 'folder' && !folder) throw new Error('请填写 Telegram 对话分组名称或 ID');
       if (folder.length > 100) throw new Error('Telegram 分组名称过长');
-      return { ...old, name, session, proxy_id:proxyId, api_id: apiId, api_hash: apiHash, dialog_folder: folder, bots: [], bot_groups: { button, command }, bot_notes: botNotes, bot_schedules:botSchedules, checkin_schedules: validateCheckinSchedules(item.checkinSchedules || [], name, folder ? 1 : botItems.length) };
+      const retry = item.checkinRetry === undefined ? old.checkin_retry || {mode:'limited',count:0,interval:30} : item.checkinRetry;
+      if (!retry || typeof retry !== 'object' || Array.isArray(retry) || !['limited','until_success'].includes(retry.mode)) throw new Error(`账号 ${name} 的签到重试模式无效`);
+      if (!Number.isInteger(retry.count) || retry.count < 0 || retry.count > 100) throw new Error('签到追加重试次数应为 0–100 的整数');
+      if (!Number.isInteger(retry.interval) || retry.interval < 5 || retry.interval > 3600) throw new Error('签到重试间隔应为 5–3600 秒的整数');
+      return { ...old, name, session, proxy_id:proxyId, api_id: apiId, api_hash: apiHash, dialog_folder: folder, bots: [], bot_groups: { button, command }, bot_notes: botNotes, bot_schedules:botSchedules, checkin_retry:{mode:retry.mode,count:retry.count,interval:retry.interval}, checkin_schedules: validateCheckinSchedules(item.checkinSchedules || [], name, folder ? 1 : botItems.length) };
     });
     const providers = input.providers.map((item, index) => {
       const old = oldProviders[item.sourceIndex] || {};
@@ -419,6 +425,12 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
       fs.writeFileSync(temp, JSON.stringify(original, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
       fs.renameSync(temp, CONFIG);
     }
+  }
+
+  function configWithoutCheckinRetry(source) {
+    const config = structuredClone(source);
+    for (const user of config.telegram?.users || config.users || []) delete user.checkin_retry;
+    return config;
   }
 
   async function saveRule(input, remove = false, enabledOnly = false) {
@@ -575,8 +587,9 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
     function output(line, stream) {
       try {
         const event = JSON.parse(line);
-        if(event.type==='health' && accounts.has(event.account)) {
-          run.lastHeartbeatAt=new Date().toISOString();health.observe(event);return;
+        if(event.type==='health') {
+          if(accounts.has(event.account)) {run.lastHeartbeatAt=new Date().toISOString();health.observe(event);}
+          return;
         }
         if(event.type==='bot_result') {
           if(!accounts.has(event.account) || typeof event.bot!=='string' || !['success','already','timeout','failed','skipped','unknown'].includes(event.status))return;
@@ -848,8 +861,10 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
           if (busy() || login.active() || shuttingDown) throw new Error('运行或登录期间不能修改配置');
           editingConfig = true;
           try {
+            const before = configWithoutCheckinRetry(readConfig());
             const config = await saveConfig(input);
-            await automation.restart();
+            // Retry policy is loaded by each new check-in; listeners need no reload.
+            if (!isDeepStrictEqual(before, configWithoutCheckinRetry(readConfig()))) await automation.restart();
             return send(res, 200, { config, automation: automation.getState(), checkinScheduler: scheduler.getState() });
           } finally { editingConfig = false; if (!shuttingDown) automation.start(); }
         }

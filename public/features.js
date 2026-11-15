@@ -117,6 +117,11 @@ function showCheckinSection(section) {
   syncCheckinRoute();
 }
 
+function renderCheckinRetry(user) {
+  const retry = user.checkinRetry || {mode:'limited',count:0,interval:30};
+  return `<section class="bot-source-settings checkin-retry-settings"><div><h3>失败重试</h3><p>一轮结束后只重试未成功的 Bot，成功和无需签到的 Bot 不重复执行。适用于手动签到、账号定时与 Bot 独立定时。</p></div><div class="checkin-retry-fields"><label class="field"><span>重试方式</span><select data-checkin-retry="mode" aria-label="签到失败重试方式"><option value="limited" ${retry.mode === 'until_success' ? '' : 'selected'}>指定重试次数</option><option value="until_success" ${retry.mode === 'until_success' ? 'selected' : ''}>持续重试直到成功</option></select></label><label class="field" data-retry-count-field ${retry.mode === 'until_success' ? 'hidden' : ''}><span>追加重试次数</span><input type="number" min="0" max="100" step="1" data-checkin-retry="count" value="${escapeHtml(retry.count)}" aria-label="签到追加重试次数"><small>0 表示不追加重试，最多 100 次；每轮保留原有验证重试。</small></label><label class="field"><span>重试间隔 · 秒</span><input type="number" min="5" max="3600" step="1" data-checkin-retry="interval" value="${escapeHtml(retry.interval)}" aria-label="签到重试间隔"><small>5–3600 秒，Telegram 要求等待更久时会顺延。</small></label></div><p data-retry-unlimited-note ${retry.mode === 'until_success' ? '' : 'hidden'}>持续重试可能长时间运行，可在当前签到弹窗停止任务；重启服务后不会自动恢复本次重试。</p></section>`;
+}
+
 function renderCheckinCenter() {
   const configured = config.users.filter(user => user.bots.length || (user.botSource ? user.botSource === 'folder' : Boolean(user.dialogFolder)));
   const botCount = config.users.reduce((sum,user) => sum + user.bots.length,0);
@@ -134,7 +139,7 @@ function renderCheckinCenter() {
     $('#checkin-account-avatar').innerHTML = accountAvatar(user);
     $('#checkin-account-summary').textContent = `${user.sessionReady ? '已登录 Telegram' : '尚未登录，请先到账号管理登录'} · ${user.bots.length} 个 Bot · ${(user.checkinSchedules || []).length} 个账号签到计划`;
     $('#checkin-account-status').dataset.checkinStatus = checkinAccountIndex;
-    $('#checkin-config-editor').innerHTML = `<div class="account-card checkin-account-card" data-checkin-account="${checkinAccountIndex}"><section data-checkin-pane="bots">${renderAccountBots(user,checkinAccountIndex)}</section><section data-checkin-pane="checkins">${renderCheckinSchedules(user,checkinAccountIndex)}</section></div>`;
+    $('#checkin-config-editor').innerHTML = `<div class="account-card checkin-account-card" data-checkin-account="${checkinAccountIndex}"><section data-checkin-pane="bots">${renderCheckinRetry(user)}${renderAccountBots(user,checkinAccountIndex)}</section><section data-checkin-pane="checkins">${renderCheckinSchedules(user,checkinAccountIndex)}</section></div>`;
     showCheckinSection(checkinSection);
   }
   renderCheckinStatus();
@@ -148,6 +153,7 @@ function readCheckinEditors() {
     if (!user) return;
     user.botSource = card.querySelector('[data-bot-source]').value;
     user.dialogFolder = card.querySelector('[data-dialog-folder]').value;
+    user.checkinRetry = Object.fromEntries([...card.querySelectorAll('[data-checkin-retry]')].map(input => [input.dataset.checkinRetry,input.type === 'number' ? Number(input.value) : input.value]));
     card.querySelectorAll('tr[data-bot-index]').forEach(row => {
       const bot = user.bots[Number(row.dataset.botIndex)];
       if (!bot) return;
