@@ -282,6 +282,99 @@ class RedPacketTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(waits),2)
                 self.assertEqual(monitor.completed[monitor.packet_key(CHAT,11)]['result'],'success')
 
+    async def test_configured_command_retry_ms_is_per_rule_and_keeps_direct_packet_pacing(self):
+        original_sleep=asyncio.sleep
+        for origin,milliseconds,interval in [('command',100,0.1),('command',725,0.725),
+                ('command',5000,5),('packet',100,0.8)]:
+            with self.subTest(origin=origin,milliseconds=milliseconds):
+                now,clicked=[0],[]
+                monitor=self.monitor([rule(commandRefreshMs=150,commandRetryMs=milliseconds,retryInterval=0.8)],clock=lambda:now[0])
+                if origin=='command':
+                    await self.begin(monitor)
+                    self.assertTrue(any(f'补充刷新 150 ms，领取重试 {milliseconds} ms' in log['text'] for log in self.logs))
+                packet=message(button=True,reply=10)
+                async def sleep(delay):
+                    now[0]+=delay
+                    await original_sleep(0)
+                async def click(**kwargs):
+                    clicked.append(now[0])
+                    return types.SimpleNamespace(message='领取成功' if len(clicked)==3 else '正在领取')
+                packet.click.side_effect=click
+                with patch.object(red.asyncio,'sleep',side_effect=sleep):
+                    await self.deliver(monitor,packet)
+                    await self.deliver(monitor,packet,edited=True)
+                    for _ in range(40):await original_sleep(0)
+                self.assertEqual(len(clicked),3)
+                for actual,expected in zip(clicked,[0,interval,interval*2]):
+                    self.assertAlmostEqual(actual,expected)
+                self.assertEqual(monitor.completed[monitor.packet_key(CHAT,11)]['result'],'success')
+
+    async def test_shared_refresh_uses_shortest_unexpired_command_rule_ms(self):
+        original_sleep=asyncio.sleep
+        now,checked=[0],[]
+        fast=rule(id='fast',commandRefreshMs=100,watchSeconds=30)
+        slow=rule(id='slow',commandRefreshMs=800,watchSeconds=60)
+        monitor=self.monitor([slow,fast],clock=lambda:now[0])
+        monitor.refreshers.clear()
+        async def sleep(delay):
+            now[0]+=delay
+            await original_sleep(0)
+        async def fetch(peer,**kwargs):
+            checked.append(now[0])
+            if len(checked)==2:
+                now[0]=30.2
+            return [message(11,'红包已领完',reply=10)] if len(checked)==4 else []
+        monitor.client.get_messages.side_effect=fetch
+        with patch.object(red.asyncio,'sleep',side_effect=sleep):
+            await self.begin(monitor)
+            for _ in range(40):await original_sleep(0)
+        self.assertEqual(len(checked),4)
+        for actual,expected in zip(checked,[0.1,0.2,30.2,31.0]):
+            self.assertAlmostEqual(actual,expected)
+        self.assertFalse(monitor.windows)
+        self.assertNotIn(CHAT,monitor.refreshers)
+        self.assertEqual(monitor.completed[monitor.packet_key(CHAT,11)]['result'],'exhausted')
+
+    async def test_custom_command_refresh_stops_after_timeout(self):
+        original_sleep=asyncio.sleep
+        now=[0]
+        monitor=self.monitor([rule(commandRefreshMs=100,watchSeconds=30)],clock=lambda:now[0])
+        monitor.refreshers.clear()
+        async def sleep(delay):
+            now[0]+=delay
+            await original_sleep(0)
+        async def fetch(peer,**kwargs):
+            now[0]=31
+            return []
+        monitor.client.get_messages.side_effect=fetch
+        with patch.object(red.asyncio,'sleep',side_effect=sleep):
+            await self.begin(monitor)
+            for _ in range(30):await original_sleep(0)
+        monitor.client.get_messages.assert_awaited_once()
+        self.assertFalse(monitor.windows)
+        self.assertNotIn(CHAT,monitor.refreshers)
+        self.assertTrue(any('本轮红包等待超时' in log['text'] for log in self.logs))
+
+    async def test_custom_command_retry_still_obeys_floodwait(self):
+        class FloodWait(Exception): seconds=2
+        now,clicked=[0],[]
+        monitor=self.monitor([rule(commandRetryMs=100)],clock=lambda:now[0])
+        await self.begin(monitor)
+        packet=message(button=True)
+        original_sleep=asyncio.sleep
+        async def sleep(delay):
+            now[0]+=delay
+            await original_sleep(0)
+        async def click(**kwargs):
+            clicked.append(now[0])
+            if len(clicked)==1:raise FloodWait()
+            return types.SimpleNamespace(message='领取成功')
+        packet.click.side_effect=click
+        with patch.object(red.asyncio,'sleep',side_effect=sleep):
+            await self.deliver(monitor,packet)
+            for _ in range(30):await original_sleep(0)
+        self.assertEqual(clicked,[0,3])
+
     async def test_red_command_refreshes_twice_as_often_and_stops_when_exhausted(self):
         original_sleep=asyncio.sleep
         for origin,interval in [('command',0.5),('packet',1)]:
@@ -303,6 +396,80 @@ class RedPacketTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(CHAT,monitor.refreshers)
                 self.assertFalse(monitor.windows)
                 self.assertEqual(monitor.completed[monitor.packet_key(CHAT,11)]['result'],'exhausted')
+
+    async def test_command_retry_includes_bot_response_time_in_the_interval(self):
+        original_sleep=asyncio.sleep
+        for origin,response_seconds,gap in [('command',0.1,0.25),('command',0.5,0.5),
+                ('command',2,2),('packet',0.5,1)]:
+            with self.subTest(origin=origin,response_seconds=response_seconds):
+                now,clicked=[0],[]
+                monitor=self.monitor(clock=lambda:now[0])
+                if origin=='command':
+                    await self.begin(monitor)
+                packet=message(button=True,reply=10)
+                async def sleep(delay):
+                    now[0]+=delay
+                    await original_sleep(0)
+                async def click(**kwargs):
+                    clicked.append(now[0])
+                    now[0]+=response_seconds
+                    await original_sleep(0)
+                    return types.SimpleNamespace(message='领取成功' if len(clicked)==3 else '正在领取')
+                packet.click.side_effect=click
+                with patch.object(red.asyncio,'sleep',side_effect=sleep):
+                    await self.deliver(monitor,packet)
+                    for _ in range(50):await original_sleep(0)
+                self.assertEqual(len(clicked),3)
+                for actual,expected in zip(clicked,[0,gap,gap*2]):
+                    self.assertAlmostEqual(actual,expected)
+                self.assertEqual(monitor.completed[monitor.packet_key(CHAT,11)]['result'],'success')
+
+    async def test_command_refresh_includes_query_time_in_the_interval(self):
+        original_sleep=asyncio.sleep
+        for origin,response_seconds,first,gap in [('command',0.2,0.5,0.5),
+                ('command',0.8,0.5,0.8),('packet',0.2,1,1.2)]:
+            with self.subTest(origin=origin,response_seconds=response_seconds):
+                now,checked=[0],[]
+                monitor=self.monitor(clock=lambda:now[0])
+                monitor.refreshers.clear()
+                async def sleep(delay):
+                    now[0]+=delay
+                    await original_sleep(0)
+                async def fetch(peer,**kwargs):
+                    checked.append(now[0])
+                    now[0]+=response_seconds
+                    return [message(11,'红包已领完',reply=10)] if len(checked)==3 else []
+                monitor.client.get_messages.side_effect=fetch
+                with patch.object(red.asyncio,'sleep',side_effect=sleep):
+                    monitor.begin_window(CHAT,10,[rule()],origin=origin)
+                    for _ in range(40):await original_sleep(0)
+                self.assertEqual(len(checked),3)
+                for actual,expected in zip(checked,[first,first+gap,first+gap*2]):
+                    self.assertAlmostEqual(actual,expected)
+                self.assertNotIn(CHAT,monitor.refreshers)
+
+    async def test_slow_callback_floodwait_keeps_waiting_from_the_error_time(self):
+        class FloodWait(Exception): seconds=2
+        now,clicked=[0],[]
+        monitor=self.monitor(clock=lambda:now[0])
+        await self.begin(monitor)
+        packet=message(button=True)
+        original_sleep=asyncio.sleep
+        async def sleep(delay):
+            now[0]+=delay
+            await original_sleep(0)
+        async def click(**kwargs):
+            clicked.append(now[0])
+            if len(clicked)==1:
+                now[0]+=0.4
+                raise FloodWait()
+            return types.SimpleNamespace(message='领取成功')
+        packet.click.side_effect=click
+        with patch.object(red.asyncio,'sleep',side_effect=sleep):
+            await self.deliver(monitor,packet)
+            for _ in range(40):await original_sleep(0)
+        self.assertEqual(len(clicked),2)
+        self.assertAlmostEqual(clicked[1],3.4,'FloodWait begins at the error response, not the request start')
 
     async def test_command_completion_restores_normal_refresh_for_remaining_direct_packet(self):
         now,checked=[0],[]

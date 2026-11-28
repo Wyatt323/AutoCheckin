@@ -367,9 +367,12 @@ function renderRedPacketCenter() {
         <div class="auto-field wide"><div class="feature-field-heading"><span>监听群组</span><button class="outline-btn" type="button" data-red-packet-add-group>＋ 添加群组</button></div><div class="feature-input-list">${(rule.groups || ['']).map((group,i) => `<div class="feature-input-item">${featurePeerInput(group,`监听群组 ${i+1}`,'data-red-packet-group')}<button class="feature-remove-item" type="button" data-red-packet-remove-group="${i}" aria-label="移除群组 ${i+1}">×</button></div>`).join('')}</div><small>支持 ID、@用户名或公开 t.me 链接，填写后自动获取群名。最多 20 个群组，执行账号需已加入。</small></div>
       </div>
       <div class="cleanup-rule-runtime" data-red-packet-runtime role="status"></div>
-      <details class="red-packet-options"><summary>识别与重试设置</summary><div class="auto-field-grid">
-        <label class="auto-field"><span>实时等待窗口 · 秒</span><input type="number" data-red-packet-field="watchSeconds" min="30" max="600" step="1" value="${rule.watchSeconds ?? 120}"><small>30–600 秒；识别 /red 后每 0.5 秒补充刷新，超时停止。</small></label>
-        <label class="auto-field"><span>基础领取重试间隔 · 秒</span><input type="number" data-red-packet-field="retryInterval" min="0.5" max="5" step="0.1" value="${rule.retryInterval ?? 0.5}"><small>首次立即点击；/red 触发后间隔减半，默认 0.25 秒。限流时按 Telegram 要求等待。</small></label>
+      <details class="red-packet-options"><summary>响应频率与识别设置</summary><div class="auto-field-grid">
+        <label class="auto-field"><span>/red 后刷新间隔 · ms</span><input type="number" data-red-packet-field="commandRefreshMs" min="100" max="5000" step="1" value="${rule.commandRefreshMs ?? 500}"><small>100–5000 ms；收到 /red 后开始补查红包消息，同群按有效规则的最短间隔刷新。</small></label>
+        <label class="auto-field"><span>/red 后领取重试间隔 · ms</span><input type="number" data-red-packet-field="commandRetryMs" min="100" max="5000" step="1" value="${rule.commandRetryMs ?? Math.round(Math.max(250,(rule.retryInterval ?? 0.5)*500))}"><small>100–5000 ms；按钮出现立即领取，未确认结果时按此间隔重试。间隔包含请求耗时，仍等待上一次回复。</small></label>
+        <div class="auto-field wide"><small>仅在收到 /red 后的本轮窗口内生效，成功、领完、失效或超时后停止。实时消息仍立即处理；这里设置请求间隔，不保证实际到账耗时。Telegram 未公布统一安全间隔，100 ms 仅为本项目设置下限；触发限流后按服务端要求等待。</small></div>
+        <label class="auto-field"><span>实时等待窗口 · 秒</span><input type="number" data-red-packet-field="watchSeconds" min="30" max="600" step="1" value="${rule.watchSeconds ?? 120}"><small>30–600 秒；从收到 /red 开始计时，超时停止本轮刷新与领取。</small></label>
+        <label class="auto-field"><span>未收到 /red 时的重试间隔 · 秒</span><input type="number" data-red-packet-field="retryInterval" min="0.5" max="5" step="0.1" value="${rule.retryInterval ?? 0.5}"><small>0.5–5 秒；直接发现 Bot 红包时使用，首次仍立即领取。</small></label>
         ${[['buttonKeywords','领取按钮识别词','好運連連\n领取红包\n领取'],['successKeywords','成功 / 已领取识别词','领取成功\n你已领取\n已经领取过'],['emptyKeywords','领完 / 失效识别词','已经被抢光\n红包已领完\n红包已过期']].map(([field,label,placeholder]) => `<label class="auto-field wide"><span>${label}</span><textarea rows="3" data-red-packet-words="${field}" aria-label="${label}" placeholder="${escapeHtml(placeholder)}">${escapeHtml((rule[field] || []).join('\n'))}</textarea><small>每行一个，最多 30 个，每个最多 80 字；留空使用默认识别词，填写后替换该类默认词。</small></label>`).join('')}
       </div></details>
     </article>`).join('') || `<div class="automation-empty">${config.users.length ? '点击“添加规则”，选择执行账号和监听群组。' : '请先添加并登录 Telegram 账号，再配置抢红包。'}</div>`;
@@ -394,7 +397,7 @@ $('#close-red-packet').addEventListener('click',() => {readEditors();redPacketEd
 $('#add-red-packet').addEventListener('click',() => {
   readEditors();
   if (!config.users.length) {toast('先添加 Telegram 账号',true);return;}
-  const rule = {id:crypto.randomUUID(),enabled:true,name:'',account:(config.users.find(user => user.sessionReady) || config.users[0]).session,groups:[''],botUsername:'',watchSeconds:120,retryInterval:0.5,buttonKeywords:[],successKeywords:[],emptyKeywords:[]};
+  const rule = {id:crypto.randomUUID(),enabled:true,name:'',account:(config.users.find(user => user.sessionReady) || config.users[0]).session,groups:[''],botUsername:'',watchSeconds:120,retryInterval:0.5,commandRefreshMs:500,commandRetryMs:250,buttonKeywords:[],successKeywords:[],emptyKeywords:[]};
   config.automations.redPackets.push(rule);RuleCards.open(`packet:${rule.id}`);
   renderFeatureCenter();$('#red-packet-rules [data-red-packet-rule]:last-child [data-red-packet-field="name"]')?.focus();
 });

@@ -29,6 +29,8 @@ def outcome(text, rule):
 def claim_retry_interval(watch, rule):
     interval = rule.get('retryInterval', 0.5)
     if watch.get('origin') == 'command':
+        if rule.get('commandRetryMs') is not None:
+            return rule['commandRetryMs'] / 1000
         return max(COMMAND_RETRY_MIN_INTERVAL, interval / 2)
     return interval
 
@@ -169,7 +171,9 @@ class RedPacketMonitor:
                 return
             self.health[chat]['commands'] += 1
             for rule in rules:
-                self.log(rule, f"发现 /red · 群 {chat} · 指令 #{message.id}，等待红包按钮 · 指令加速：0.5 秒补充刷新，领取重试间隔减半（最低 0.25 秒）")
+                refresh_ms = rule.get('commandRefreshMs', COMMAND_REFRESH_INTERVAL * 1000)
+                retry_ms = claim_retry_interval({'origin':'command'}, rule) * 1000
+                self.log(rule, f"发现 /red · 群 {chat} · 指令 #{message.id}，等待红包按钮 · 指令加速：补充刷新 {refresh_ms:g} ms，领取重试 {retry_ms:g} ms（首次立即领取；本轮结束后停止）")
             self.report_health(force=True)
             return
         await self.discover(chat,message)
@@ -349,6 +353,7 @@ class RedPacketMonitor:
                         self.next_callback_at = self.clock()+retry_interval
                         continue
                     packet['attempts'] += 1
+                    attempt_started = self.clock()
                     try:
                         answer = await asyncio.wait_for(message.click(i=button[0],j=button[1]),timeout=min(10,max(0.01,deadline-self.clock())))
                         result_text = getattr(answer,'message','') or ''
@@ -375,17 +380,23 @@ class RedPacketMonitor:
                             watch['done'] = True
                             self.log(rule,f'领取失败 · 群 {chat} · 消息 #{message_id}：{error}','failed','error')
                             return
-                    self.next_callback_at = max(self.next_callback_at,self.clock()+retry_interval)
+                    retry_from = attempt_started if watch.get('origin') == 'command' else self.clock()
+                    self.next_callback_at = max(self.next_callback_at,retry_from+retry_interval)
         finally:
             packet['done'] = True
             # Keep the packet key until its window expires, so duplicate edits cannot spawn a second claim loop.
 
     async def refresh(self, chat):
         peer = self.groups[chat]['peer']
+        refresh_started = self.clock()
         try:
             while not self.closed:
-                command_active = any(watch.get('origin') == 'command' for watch in self.active(chat))
-                await asyncio.sleep(COMMAND_REFRESH_INTERVAL if command_active else 1)
+                command_intervals = [rule.get('commandRefreshMs', COMMAND_REFRESH_INTERVAL * 1000) / 1000
+                    for watch in self.active(chat) if watch.get('origin') == 'command'
+                    for rule in watch['rules'] if self.clock() < watch['started']+rule.get('watchSeconds',120)]
+                delay = max(0, refresh_started+min(command_intervals)-self.clock()) if command_intervals else 1
+                await asyncio.sleep(delay)
+                refresh_started = self.clock()
                 watches = self.active(chat)
                 for (group,_), watch in list(self.windows.items()):
                     if group != chat or watch['done'] or watch['deadline'] > self.clock():

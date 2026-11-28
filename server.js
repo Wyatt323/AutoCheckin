@@ -268,13 +268,18 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
       const watchSeconds=item.watchSeconds ?? 120, retryInterval=item.retryInterval ?? 0.5;
       if (!Number.isInteger(watchSeconds) || watchSeconds<30 || watchSeconds>600) throw Error(`${label} 的实时刷新窗口须为 30–600 秒`);
       if (typeof retryInterval!=='number' || !Number.isFinite(retryInterval) || retryInterval<0.5 || retryInterval>5) throw Error(`${label} 的重试间隔须为 0.5–5 秒`);
+      const commandRefreshMs=item.commandRefreshMs ?? 500;
+      const commandRetryMs=item.commandRetryMs ?? Math.round(Math.max(250,retryInterval*500));
+      for (const [value,title] of [[commandRefreshMs,'/red 后刷新间隔'],[commandRetryMs,'/red 后领取重试间隔']]) {
+        if (!Number.isInteger(value) || value<100 || value>5000) throw Error(`${label} 的${title}须为 100–5000 ms 的整数`);
+      }
       const keywords = field => {
         const values=item[field] ?? [];
         if (!Array.isArray(values) || values.length>30 || values.some(value=>typeof value!=='string' || value.length>80)) throw Error(`${label} 的识别词最多 30 个，每个不超过 80 字`);
         return [...new Set(values.map(value=>value.trim()).filter(Boolean))];
       };
       return {id:idFor(item,label),name:String(item.name || '').trim().slice(0,80),enabled:item.enabled!==false,account:accountFor(item,label),groups,botUsername,
-        watchSeconds,retryInterval,buttonKeywords:keywords('buttonKeywords'),successKeywords:keywords('successKeywords'),emptyKeywords:keywords('emptyKeywords')};
+        watchSeconds,retryInterval,commandRefreshMs,commandRetryMs,buttonKeywords:keywords('buttonKeywords'),successKeywords:keywords('successKeywords'),emptyKeywords:keywords('emptyKeywords')};
     });
     const links = new Map();
     for (const rule of [...normalizedForwards, ...normalizedForwardPins].filter(rule => rule.enabled)) {

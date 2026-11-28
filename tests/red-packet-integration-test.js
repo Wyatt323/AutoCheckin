@@ -50,9 +50,26 @@ time.sleep(60)
     assert.deepEqual(config.automations.redPackets[0].groups,['@group_one','-100123']);
     assert.deepEqual(config.automations.redPackets[0].buttonKeywords,['好運連連']);
     assert.equal(config.automations.redPackets[0].botUsername,'@niubi_bot');
+    assert.equal(config.automations.redPackets[0].commandRefreshMs,500);
+    assert.equal(config.automations.redPackets[0].commandRetryMs,250);
+    const legacy=structuredClone(config);delete legacy.automations.redPackets[0].commandRetryMs;legacy.automations.redPackets[0].retryInterval=0.8;
+    assert.equal((await save(legacy)).status,200);
+    assert.equal((await state(admin)).config.automations.redPackets[0].commandRetryMs,400,'legacy retry rhythm is preserved on save');
+    assert.equal((await save(config)).status,200);
     for(const change of [r=>r.groups=[],r=>r.groups=Array(21).fill('@group'),r=>r.groups=['bad value'],r=>r.account='other_user',r=>r.watchSeconds=29,r=>r.watchSeconds=601,r=>r.retryInterval=0.1,r=>r.retryInterval=6,r=>r.botUsername='-100123',r=>r.enabled='false',r=>r.successKeywords=Array(31).fill('ok'),r=>r.emptyKeywords=['x'.repeat(81)]]){
       const invalid=structuredClone(config);change(invalid.automations.redPackets[0]);assert.equal((await save(invalid)).status,400);
     }
+    for(const field of ['commandRefreshMs','commandRetryMs']){
+      for(const value of [0,99,5001,100.5,'100',true]){
+        const invalid=structuredClone(config);invalid.automations.redPackets[0][field]=value;
+        assert.equal((await save(invalid)).status,400,`${field} rejects ${JSON.stringify(value)}`);
+      }
+    }
+    const custom=structuredClone(config);Object.assign(custom.automations.redPackets[0],{commandRefreshMs:100,commandRetryMs:5000});
+    custom.automations.redPackets.push({...custom.automations.redPackets[0],id:'red_rule_002',enabled:false,commandRefreshMs:975,commandRetryMs:125});
+    assert.equal((await save(custom)).status,200);
+    assert.deepEqual((await state(admin)).config.automations.redPackets.map(rule=>[rule.commandRefreshMs,rule.commandRetryMs]),[[100,5000],[975,125]],'each rule persists separate intervals');
+    assert.equal((await save(config)).status,200);
     const duplicate=structuredClone(config);duplicate.automations.forwardPins=[{id:'red_rule_001',account:'first',enabled:false,sources:['@source'],target:'@target'}];
     assert.equal((await save(duplicate)).status,400,'rule IDs are unique across plugin types');
     const logs=async(cookie=admin,query='?category=red_packet')=>(await(await request('/api/runs'+query,cookie)).json()).records;
@@ -123,12 +140,15 @@ time.sleep(60)
       await card.locator('.red-packet-options summary').click();await card.locator('[data-red-packet-words="successKeywords"]').fill('入账完成\n已经领取过');
       await card.locator('[data-red-packet-field="watchSeconds"]').fill('180');
       await card.locator('[data-red-packet-field="retryInterval"]').fill('0.8');
+      await card.locator('[data-red-packet-field="commandRefreshMs"]').fill('150');
+      await card.locator('[data-red-packet-field="commandRetryMs"]').fill('125');
       await page.waitForTimeout(2200);assert.equal(await card.locator('[data-red-packet-group]').last().inputValue(),'@new_group','polling preserves unsaved edits');
       await card.locator('[data-rule-save]').click();await page.locator('#toast').filter({hasText:'规则已保存'}).waitFor();
       const saved=(await state(admin)).config.automations.redPackets[0];assert.equal(saved.account,'second');assert.equal(saved.watchSeconds,180);assert.equal(saved.retryInterval,0.8);assert.deepEqual(saved.successKeywords,['入账完成','已经领取过']);assert.equal(saved.groups.length,3);
+      assert.equal(saved.commandRefreshMs,150);assert.equal(saved.commandRetryMs,125);
       await card.locator('[data-red-packet-runtime]').filter({hasText:'已接收 12 条实时消息'}).waitFor();
       await card.locator('[data-rule-toggle]').click();
-      await card.locator('.red-packet-options summary').click();
+      if(await card.locator('.red-packet-options').getAttribute('open')!==null)await card.locator('.red-packet-options summary').click();
       await page.waitForFunction(()=>!document.querySelector('#toast').classList.contains('show'));await screenshot('red-packet-desktop');
       await card.locator('.red-packet-options summary').click();await screenshot('red-packet-options');
       for(const width of [1440,1024,390,320]){
@@ -139,6 +159,10 @@ time.sleep(60)
       const added=page.locator('[data-red-packet-rule]').last();await added.locator('[data-red-packet-group]').fill('@other_group');await added.locator('.auto-switch').click();
       await added.locator('[data-rule-save]').click();await page.locator('#toast').filter({hasText:'规则已保存'}).waitFor();
       await page.reload();await page.locator('#open-red-packet').click();assert.equal(await page.locator('[data-red-packet-rule]').count(),2);
+      await card.locator('[data-rule-toggle]').click();
+      if(await card.locator('.red-packet-options').getAttribute('open')===null)await card.locator('.red-packet-options summary').click();
+      assert.equal(await card.locator('[data-red-packet-field="commandRefreshMs"]').inputValue(),'150');
+      assert.equal(await card.locator('[data-red-packet-field="commandRetryMs"]').inputValue(),'125');
       await page.locator('[data-red-packet-rule]').last().locator('[data-red-packet-remove]').click();await page.getByRole('dialog',{name:'删除规则',exact:true}).getByRole('button',{name:'删除规则'}).click();
       await page.locator('#toast').filter({hasText:'规则已删除'}).waitFor();
       await card.locator('[data-rule-logs]').click();assert.equal(await page.locator('#log-filter-category').inputValue(),'red_packet');
