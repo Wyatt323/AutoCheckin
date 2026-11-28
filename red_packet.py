@@ -8,6 +8,8 @@ SUCCESS_WORDS = ['领取成功', '領取成功', '成功领取', '成功領取',
 EMPTY_WORDS = ['红包已领完', '紅包已領完', '红包已被领完', '紅包已被領完', '红包已抢完', '紅包已搶完', '红包领完了', '紅包領完了', '红包抢完了', '紅包搶完了', '红包已过期', '紅包已過期', '红包不存在', '紅包不存在', '手慢了', '已被抢光', '已被搶光', '已经被抢光', '已經被搶光']
 RED_COMMAND = re.compile(r'^/red', re.I)
 PREPARING_WORDS = ['正在准备红包', '正在準備紅包', '准备红包，稍等', '準備紅包，稍等']
+COMMAND_REFRESH_INTERVAL = 0.5
+COMMAND_RETRY_MIN_INTERVAL = 0.25
 
 
 def contains(text, words):
@@ -22,6 +24,13 @@ def outcome(text, rule):
     if contains(text, rule.get('successKeywords') or SUCCESS_WORDS):
         return 'success'
     return None
+
+
+def claim_retry_interval(watch, rule):
+    interval = rule.get('retryInterval', 0.5)
+    if watch.get('origin') == 'command':
+        return max(COMMAND_RETRY_MIN_INTERVAL, interval / 2)
+    return interval
 
 
 def claim_button(message, rule):
@@ -160,7 +169,7 @@ class RedPacketMonitor:
                 return
             self.health[chat]['commands'] += 1
             for rule in rules:
-                self.log(rule, f"发现 /red · 群 {chat} · 指令 #{message.id}，等待红包按钮")
+                self.log(rule, f"发现 /red · 群 {chat} · 指令 #{message.id}，等待红包按钮 · 指令加速：0.5 秒补充刷新，领取重试间隔减半（最低 0.25 秒）")
             self.report_health(force=True)
             return
         await self.discover(chat,message)
@@ -325,6 +334,7 @@ class RedPacketMonitor:
     async def claim(self, chat, message_id, packet):
         watch, rule = packet['watch'], packet['rule']
         deadline = watch['started']+rule.get('watchSeconds',120)
+        retry_interval = claim_retry_interval(watch, rule)
         try:
             while not self.closed and not watch['done'] and self.clock() < deadline:
                 async with self.callback_lock:
@@ -336,7 +346,7 @@ class RedPacketMonitor:
                     message = self.messages.get((chat,message_id))
                     button = claim_button(message,rule)
                     if button is None:
-                        self.next_callback_at = self.clock()+rule.get('retryInterval',0.5)
+                        self.next_callback_at = self.clock()+retry_interval
                         continue
                     packet['attempts'] += 1
                     try:
@@ -365,7 +375,7 @@ class RedPacketMonitor:
                             watch['done'] = True
                             self.log(rule,f'领取失败 · 群 {chat} · 消息 #{message_id}：{error}','failed','error')
                             return
-                    self.next_callback_at = max(self.next_callback_at,self.clock()+rule.get('retryInterval',0.5))
+                    self.next_callback_at = max(self.next_callback_at,self.clock()+retry_interval)
         finally:
             packet['done'] = True
             # Keep the packet key until its window expires, so duplicate edits cannot spawn a second claim loop.
@@ -374,7 +384,8 @@ class RedPacketMonitor:
         peer = self.groups[chat]['peer']
         try:
             while not self.closed:
-                await asyncio.sleep(1)
+                command_active = any(watch.get('origin') == 'command' for watch in self.active(chat))
+                await asyncio.sleep(COMMAND_REFRESH_INTERVAL if command_active else 1)
                 watches = self.active(chat)
                 for (group,_), watch in list(self.windows.items()):
                     if group != chat or watch['done'] or watch['deadline'] > self.clock():

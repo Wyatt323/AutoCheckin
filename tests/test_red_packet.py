@@ -249,6 +249,102 @@ class RedPacketTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.55)
         self.assertEqual(packet.click.await_count,2)
 
+    async def test_red_command_halves_retry_wait_but_direct_packets_keep_configured_wait(self):
+        original_sleep=asyncio.sleep
+        for origin,configured,interval in [('command',None,0.25),('command',0.5,0.25),
+                ('command',0.8,0.4),('command',5,2.5),('packet',None,0.5),('packet',0.8,0.8)]:
+            with self.subTest(origin=origin,configured=configured):
+                now,clicked,waits=[0],[],[]
+                settings=rule()
+                if configured is None:
+                    settings.pop('retryInterval')
+                else:
+                    settings['retryInterval']=configured
+                monitor=self.monitor([settings],clock=lambda:now[0])
+                if origin=='command':
+                    await self.begin(monitor)
+                packet=message(button=True,reply=10)
+                async def click(**kwargs):
+                    clicked.append(now[0])
+                    return types.SimpleNamespace(message='领取成功' if len(clicked)==3 else '正在领取')
+                async def sleep(delay):
+                    waits.append(delay)
+                    now[0]+=delay
+                    await original_sleep(0)
+                packet.click.side_effect=click
+                with patch.object(red.asyncio,'sleep',side_effect=sleep):
+                    await self.deliver(monitor,packet)
+                    await self.deliver(monitor,packet,edited=True)
+                    for _ in range(40):await original_sleep(0)
+                self.assertEqual(len(clicked),3,'duplicate edits still share one claim loop and success stops it')
+                for actual,expected in zip(clicked,[0,interval,interval*2]):
+                    self.assertAlmostEqual(actual,expected)
+                self.assertEqual(len(waits),2)
+                self.assertEqual(monitor.completed[monitor.packet_key(CHAT,11)]['result'],'success')
+
+    async def test_red_command_refreshes_twice_as_often_and_stops_when_exhausted(self):
+        original_sleep=asyncio.sleep
+        for origin,interval in [('command',0.5),('packet',1)]:
+            with self.subTest(origin=origin):
+                now,checked=[0],[]
+                monitor=self.monitor(clock=lambda:now[0])
+                monitor.refreshers.clear()
+                async def sleep(delay):
+                    now[0]+=delay
+                    await original_sleep(0)
+                async def fetch(peer,**kwargs):
+                    checked.append(now[0])
+                    return [message(11,'红包已领完',reply=10)] if len(checked)==3 else []
+                monitor.client.get_messages.side_effect=fetch
+                with patch.object(red.asyncio,'sleep',side_effect=sleep):
+                    monitor.begin_window(CHAT,10,[rule()],origin=origin)
+                    for _ in range(40):await original_sleep(0)
+                self.assertEqual(checked,[interval,interval*2,interval*3])
+                self.assertNotIn(CHAT,monitor.refreshers)
+                self.assertFalse(monitor.windows)
+                self.assertEqual(monitor.completed[monitor.packet_key(CHAT,11)]['result'],'exhausted')
+
+    async def test_command_completion_restores_normal_refresh_for_remaining_direct_packet(self):
+        now,checked=[0],[]
+        monitor=self.monitor(clock=lambda:now[0])
+        monitor.refreshers.clear()
+        original_sleep=asyncio.sleep
+        async def sleep(delay):
+            now[0]+=delay
+            await original_sleep(0)
+        async def fetch(peer,**kwargs):
+            checked.append(now[0])
+            return [message(11,'红包已领完',reply=10)] if len(checked)==1 else [message(6,'红包已领完',reply=5)]
+        monitor.client.get_messages.side_effect=fetch
+        with patch.object(red.asyncio,'sleep',side_effect=sleep):
+            monitor.begin_window(CHAT,5,[rule()],origin='packet')
+            await self.begin(monitor,id=10)
+            for _ in range(40):await original_sleep(0)
+        self.assertEqual(checked,[0.5,1.5],'normal refresh resumes once only a direct packet remains')
+        self.assertFalse(monitor.windows)
+        self.assertNotIn(CHAT,monitor.refreshers)
+
+    async def test_fast_refresh_obeys_account_floodwait(self):
+        class FloodWait(Exception): seconds=2
+        now,checked=[0],[]
+        monitor=self.monitor(clock=lambda:now[0])
+        monitor.refreshers.clear()
+        original_sleep=asyncio.sleep
+        async def sleep(delay):
+            now[0]+=delay
+            await original_sleep(0)
+        async def fetch(peer,**kwargs):
+            checked.append(now[0])
+            if len(checked)==1:raise FloodWait()
+            return [message(11,'红包已领完',reply=10)]
+        monitor.client.get_messages.side_effect=fetch
+        with patch.object(red.asyncio,'sleep',side_effect=sleep):
+            await self.begin(monitor)
+            for _ in range(40):await original_sleep(0)
+        self.assertEqual(checked,[0.5,3.5],'no refresh RPC is sent during the shared FloodWait')
+        self.assertTrue(any('刷新限流' in log['text'] for log in self.logs))
+        self.assertNotIn(CHAT,monitor.refreshers)
+
     async def test_account_isolation_and_terminal_restart_dedupe(self):
         completed={}
         first=self.monitor(completed=completed)

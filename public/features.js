@@ -368,8 +368,8 @@ function renderRedPacketCenter() {
       </div>
       <div class="cleanup-rule-runtime" data-red-packet-runtime role="status"></div>
       <details class="red-packet-options"><summary>识别与重试设置</summary><div class="auto-field-grid">
-        <label class="auto-field"><span>实时等待窗口 · 秒</span><input type="number" data-red-packet-field="watchSeconds" min="30" max="600" step="1" value="${rule.watchSeconds ?? 120}"><small>30–600 秒，超时停止本轮刷新。</small></label>
-        <label class="auto-field"><span>领取重试间隔 · 秒</span><input type="number" data-red-packet-field="retryInterval" min="0.5" max="5" step="0.1" value="${rule.retryInterval ?? 0.5}"><small>首次立即点击，后续默认 0.5 秒；限流时按 Telegram 要求等待。</small></label>
+        <label class="auto-field"><span>实时等待窗口 · 秒</span><input type="number" data-red-packet-field="watchSeconds" min="30" max="600" step="1" value="${rule.watchSeconds ?? 120}"><small>30–600 秒；识别 /red 后每 0.5 秒补充刷新，超时停止。</small></label>
+        <label class="auto-field"><span>基础领取重试间隔 · 秒</span><input type="number" data-red-packet-field="retryInterval" min="0.5" max="5" step="0.1" value="${rule.retryInterval ?? 0.5}"><small>首次立即点击；/red 触发后间隔减半，默认 0.25 秒。限流时按 Telegram 要求等待。</small></label>
         ${[['buttonKeywords','领取按钮识别词','好運連連\n领取红包\n领取'],['successKeywords','成功 / 已领取识别词','领取成功\n你已领取\n已经领取过'],['emptyKeywords','领完 / 失效识别词','已经被抢光\n红包已领完\n红包已过期']].map(([field,label,placeholder]) => `<label class="auto-field wide"><span>${label}</span><textarea rows="3" data-red-packet-words="${field}" aria-label="${label}" placeholder="${escapeHtml(placeholder)}">${escapeHtml((rule[field] || []).join('\n'))}</textarea><small>每行一个，最多 30 个，每个最多 80 字；留空使用默认识别词，填写后替换该类默认词。</small></label>`).join('')}
       </div></details>
     </article>`).join('') || `<div class="automation-empty">${config.users.length ? '点击“添加规则”，选择执行账号和监听群组。' : '请先添加并登录 Telegram 账号，再配置抢红包。'}</div>`;
