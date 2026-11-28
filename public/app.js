@@ -431,8 +431,13 @@ function allRuleContexts(source = config) {
 // Stable key order avoids marking a rule dirty when a form reconstructs its object.
 function ruleSignature(rule) {
   // Compare editor defaults and the browser's minute-only representation of zero seconds.
-  const comparable = rule.repeat === 'daily' ? {...rule,timeMode:rule.timeMode || 'fixed'}
+  let comparable = rule.repeat === 'daily' ? {...rule,timeMode:rule.timeMode || 'fixed'}
     : rule.repeat === 'once' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00$/.test(rule.time || '') ? {...rule,time:rule.time.slice(0,-3)} : rule;
+  // Legacy packet records reach /api/state unchanged. Reading their rendered defaults
+  // must not create a draft, but editing either interval must still count as a change.
+  if (Array.isArray(rule.groups)) comparable = {...comparable,
+    commandRefreshMs:rule.commandRefreshMs ?? 500,
+    commandRetryMs:rule.commandRetryMs ?? Math.round(Math.max(250,(rule.retryInterval ?? 0.5)*500))};
   return JSON.stringify(comparable,Object.keys(comparable).sort());
 }
 function ruleContext(card) { return allRuleContexts().find(context => context.key === card?.dataset.ruleKey); }

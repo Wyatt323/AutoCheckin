@@ -14,7 +14,7 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('n
       checkinSchedules:[{id:'daily_'+session,enabled:true,repeat:'daily',timeMode:'fixed',time:'09:30:15'}]
     })),automations:{forwards:[],schedules:[{id:'message_1',name:'',enabled:true,account:'Labubu',repeat:'daily',timeMode:'fixed',time:'10:00:20',target:'@announcements',message:'原始消息\n完整保留'}],
       forwardPins:[{id:'forward_1',enabled:true,name:'重要通知同步',account:'Labubu',sources:['@source'],target:'@announcements',keywords:['通知'],pinAfterForward:true}],
-      redPackets:[1,2].map(id=>({id:'packet_'+id,enabled:true,name:id===1 ? '牛币群红包' : '交流群红包',account:'Labubu',groups:['-1001234567'],botUsername:'@example_bot',watchSeconds:120,retryInterval:0.5,buttonKeywords:[],successKeywords:[],emptyKeywords:[]}))},
+      redPackets:[1,2].map(id=>({id:'packet_'+id,enabled:true,name:id===1 ? '牛币群红包' : '交流群红包',account:'Labubu',groups:['-1001234567'],botUsername:'@example_bot',watchSeconds:120,retryInterval:id===2 ? 2 : 0.5,buttonKeywords:[],successKeywords:[],emptyKeywords:[]}))},
       plugins:{zeroSpeakers:[{id:'cleanup_1',name:'群成员检查',account:'Labubu',group:'@members'}]}};
     const status={python:'offline',run:{state:'idle',lines:[]},automation:{status:'running',message:'离线测试监听',lines:[],redPackets:{Labubu:{groups:[{ruleIds:['packet_1','packet_2'],received:12,commands:2,packets:2,fallbackChecks:5}]}}},checkinScheduler:{events:[],planned:[]}};
     await page.route('**/*',async route=>{
@@ -140,6 +140,17 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('n
     await saveStatus(layoutExample,'已保存',false,true);
     assert.equal(await layoutExample.locator('[data-rule-save]').isDisabled(),true,'reverting content clears dirty state');
     await layoutExample.locator('.red-packet-options summary').click();
+    // The real API returns legacy disk rules without the optional millisecond fields.
+    // Defaults must stay saved; neither a genuine edit nor its revert may be ignored.
+    for(const [field,original,edited] of [['commandRefreshMs','500','600'],['commandRetryMs','1000','1100']]){
+      const input=layoutExample.locator(`[data-red-packet-field="${field}"]`);
+      assert.equal(await input.inputValue(),original);
+      await input.fill(edited);await saveStatus(layoutExample,'未保存修改',true,false);
+      assert.equal(await layoutExample.locator('[data-rule-save]').isEnabled(),true);
+      await input.fill(original);await saveStatus(layoutExample,'已保存',false,true);
+      assert.equal(await layoutExample.locator('[data-rule-save]').isDisabled(),true);
+    }
+    assert.equal(saves.length,0,'reading defaults and reverting interval edits never auto-save');
     for(const width of [1440,768,390,320]){await page.setViewportSize({width,height:1100});await controlsUnclipped(layoutExample,'expanded retry settings',width);}
     await layoutExample.locator('.red-packet-options summary').click();await page.setViewportSize({width:1440,height:1100});
     await toggle(layoutExample).click();
