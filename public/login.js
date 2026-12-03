@@ -1,4 +1,4 @@
-// Login UI keeps passwords in an input/request only, never in config or storage.
+// Login inputs stay in the form/request only, never in config or browser storage.
 let loginState = null;
 let dismissedLoginId = null;
 let refreshedLoginId = null;
@@ -7,14 +7,24 @@ let profileStarting = false;
 const attemptedProfiles = new Set();
 const manualProfiles = new Set();
 let profileErrorId = null;
+let loginSubmitting = false;
 const loginDialog = document.createElement('dialog');
 loginDialog.id = 'login-dialog';
 loginDialog.setAttribute('aria-labelledby', 'login-title');
-loginDialog.innerHTML = `<h2 id="login-title">Telegram 登录</h2><p id="login-account"></p><p id="login-status" role="status" aria-live="polite"></p><img id="login-qr" alt="Telegram 登录二维码" width="260" height="260" hidden><p>手机 Telegram → 设置 → 设备 → 连接桌面设备。二维码仅用于此账号登录，请勿分享。</p><form id="login-password-form" hidden><label>两步验证密码<input id="login-password" type="password" maxlength="256" autocomplete="off" required></label><button type="submit" class="outline-btn">验证密码</button></form><button id="login-cancel" type="button" class="outline-btn">取消登录</button>`;
+loginDialog.innerHTML = `<h2 id="login-title">Telegram 登录</h2><p id="login-account"></p>
+  <div id="login-methods" class="login-methods" role="group" aria-label="Telegram 登录方式"><button type="button" data-login-method="qr" aria-pressed="true">扫码登录</button><button type="button" data-login-method="phone" aria-pressed="false">手机号登录</button></div>
+  <p id="login-status" role="status" aria-live="polite"></p>
+  <img id="login-qr" alt="Telegram 登录二维码" width="260" height="260" hidden>
+  <p id="login-qr-help">手机 Telegram → 设置 → 设备 → 连接桌面设备。二维码仅用于此账号登录，请勿分享。</p>
+  <form id="login-phone-form" class="login-entry-form" hidden><label for="login-phone">Telegram 手机号</label><input id="login-phone" type="tel" inputmode="tel" autocomplete="tel" maxlength="40" placeholder="例如 +8613812345678" aria-describedby="login-phone-help" required><small id="login-phone-help">请包含 + 和国家区号。验证码接收方式由 Telegram 决定，可能发送至已登录的 Telegram 客户端。</small><button type="submit" class="primary-btn">获取验证码</button></form>
+  <form id="login-code-form" class="login-entry-form" hidden><label for="login-code">登录验证码<span id="login-code-destination"></span></label><input id="login-code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{3,10}" minlength="3" maxlength="10" placeholder="输入验证码" required><small>请输入 Telegram 发来的验证码；开启两步验证的账号还需验证密码。</small><div class="login-code-actions"><button type="button" id="login-change-phone" class="outline-btn">更换手机号</button><button type="submit" class="primary-btn">验证并登录</button></div></form>
+  <form id="login-password-form" class="login-entry-form" hidden><label for="login-password">两步验证密码</label><input id="login-password" type="password" maxlength="256" autocomplete="off" required><button type="submit" class="primary-btn">验证密码</button></form>
+  <button id="login-cancel" type="button" class="outline-btn">取消登录</button>`;
 document.body.append(loginDialog);
 function renderLogin(state) {
   const previous = loginState;
   loginState = state;
+  if (previous?.id !== state.id || previous?.method !== state.method || ['success','error','cancelled'].includes(state.state)) clearLoginInputs();
   $$('.save-btn,#restart-automation,[data-login-account],[data-profile-account]').forEach(button => {
     button.disabled = state.active || runBusy() || (button.classList.contains('save-btn') && typeof savingConfig !== 'undefined' && savingConfig) || (button.dataset.profileAccount !== undefined && !config?.users[Number(button.dataset.profileAccount)]?.sessionReady);
     if (button.dataset.profileAccount !== undefined) {
@@ -29,12 +39,24 @@ function renderLogin(state) {
   if ((!loginDialog.open || loginDialog.classList?.contains('ui-dialog-closing')) && state.active && state.mode !== 'profile') loginDialog.showModal();
   $('#login-account').textContent = state.account || '';
   $('#login-status').textContent = state.message || '正在准备登录';
+  $('#login-methods').hidden = state.mode === 'profile';
+  $$('[data-login-method]').forEach(button => {
+    button.setAttribute('aria-pressed',String((state.method || 'qr') === button.dataset.loginMethod));
+    button.disabled=loginSubmitting || (state.active && !['qr','phone_required','code_required'].includes(state.state));
+  });
   const image = $('#login-qr');
   image.hidden = state.state !== 'qr' || !state.png;
   if (!image.hidden) image.src = `data:image/png;base64,${state.png}`;
   else image.removeAttribute('src');
+  $('#login-qr-help').hidden = state.state !== 'qr';
+  $('#login-phone-form').hidden = state.state !== 'phone_required';
+  $('#login-code-form').hidden = state.state !== 'code_required';
+  $('#login-code-destination').textContent = state.phoneMasked ? ` · ${state.phoneMasked}` : '';
+  $('#login-code').placeholder = state.codeLength ? `输入 ${state.codeLength} 位验证码` : '输入验证码';
   $('#login-password-form').hidden = state.state !== 'password_required';
-  if (state.state === 'password_required' && previous?.state !== state.state) $('#login-password').focus();
+  $$('#login-dialog form input,#login-dialog form button').forEach(input=>{input.disabled=loginSubmitting || !state.active;});
+  const focusInput={phone_required:'#login-phone',code_required:'#login-code',password_required:'#login-password'}[state.state];
+  if (focusInput && (previous?.state !== state.state || previous?.id !== state.id)) $(focusInput).focus();
   $('#login-cancel').textContent = state.active ? '取消登录' : '关闭';
   if (state.state === 'success' && !state.active && refreshedLoginId !== state.id && refreshingLoginId !== state.id && config) {
     const completedId = state.id;
@@ -51,7 +73,7 @@ function renderLogin(state) {
       if (loginState?.id === completedId && loginState.state === 'success' && !loginState.active) {
         refreshedLoginId = completedId;
         dismissedLoginId = completedId;
-        $('#login-password').value = '';
+        clearLoginInputs();
         $('#login-qr').removeAttribute('src');
         loginDialog.close();
         if (state.mode !== 'profile' || manualProfiles.has(state.id)) toast(state.mode === 'profile' ? 'Telegram 头像与资料已同步' : 'Telegram 登录成功');
@@ -103,19 +125,48 @@ document.addEventListener('click', async event => {
   catch (error) { toast(error.message, true); }
   finally { button.disabled = false; }
 });
+function clearLoginInputs() {
+  for (const selector of ['#login-phone','#login-code','#login-password']) $(selector).value='';
+}
+async function submitLogin(url, payload) {
+  if (loginSubmitting) return;
+  loginSubmitting=true;
+  renderLogin(loginState);
+  try { renderLogin((await api(url,{method:'POST',body:JSON.stringify(payload)})).login); }
+  catch(error) { toast(error.message,true); }
+  finally {loginSubmitting=false;renderLogin(loginState);}
+}
+async function changeLoginMethod(method) {
+  if (loginSubmitting || !loginState?.account) return;
+  if (loginState.active && method===(loginState.method || 'qr') && ['qr','phone_required'].includes(loginState.state)) return;
+  clearLoginInputs();
+  if (loginState.active) await submitLogin('/api/login/method',{id:loginState.id,method});
+  else {dismissedLoginId=null;await submitLogin('/api/login/start',{account:loginState.account,method});}
+}
+$$('[data-login-method]').forEach(button=>button.addEventListener('click',()=>changeLoginMethod(button.dataset.loginMethod)));
+$('#login-change-phone').addEventListener('click',()=>changeLoginMethod('phone'));
+$('#login-phone-form').addEventListener('submit',async event=>{
+  event.preventDefault();
+  await submitLogin('/api/login/phone',{id:loginState.id,phone:$('#login-phone').value});
+});
+$('#login-code-form').addEventListener('submit',async event=>{
+  event.preventDefault();
+  const code=$('#login-code').value.trim();
+  $('#login-code').value='';
+  await submitLogin('/api/login/code',{id:loginState.id,code});
+});
 $('#login-password-form').addEventListener('submit', async event => {
   event.preventDefault();
   const input = $('#login-password');
-  const body = JSON.stringify({ id:loginState.id, password:input.value });
+  const password=input.value;
   input.value = '';
-  try { renderLogin((await api('/api/login/password', { method:'POST', body })).login); }
-  catch (error) { toast(error.message, true); }
+  await submitLogin('/api/login/password',{id:loginState.id,password});
 });
 async function closeLogin() {
   try {
     if (loginState?.active) renderLogin((await api('/api/login/cancel', { method:'POST', body:JSON.stringify({ id:loginState.id }) })).login);
     dismissedLoginId = loginState?.id;
-    $('#login-password').value = '';
+    clearLoginInputs();
     $('#login-qr').removeAttribute('src');
     loginDialog.close();
   } catch (error) { toast(error.message, true); }

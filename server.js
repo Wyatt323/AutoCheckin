@@ -840,7 +840,10 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
         if (req.method === 'POST' && url.pathname.startsWith('/api/login/')) {
           const input = await bodyJson(req);
           if (shuttingDown) throw new Error('服务正在停止');
-          if (url.pathname === '/api/login/start') return send(res, 200, { login: await login.start(input.account) });
+          if (url.pathname === '/api/login/start') return send(res, 200, { login: await login.start(input.account, {method:input.method ?? 'qr'}) });
+          if (url.pathname === '/api/login/method') return send(res, 200, { login: login.method(input.id, input.method) });
+          if (url.pathname === '/api/login/phone') return send(res, 200, { login: login.phone(input.id, input.phone) });
+          if (url.pathname === '/api/login/code') return send(res, 200, { login: login.code(input.id, input.code) });
           if (url.pathname === '/api/login/password') return send(res, 200, { login: login.password(input.id, input.password) });
           if (url.pathname === '/api/login/cancel') return send(res, 200, { login: login.cancel(input.id) });
         }

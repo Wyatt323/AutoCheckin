@@ -326,6 +326,22 @@ dialog::backdrop, #login-dialog::backdrop, #run-log-dialog::backdrop { backgroun
 #login-qr { background: #fff; border: 2px solid var(--ink); border-radius: 15px; }
 #login-status { color: var(--ink)!important; background: var(--green-soft); border: 1.5px solid var(--ink); }
 #login-password-form label { color: var(--ink); font-size: 12px; }
+#login-dialog [hidden] { display:none!important; }
+.login-methods { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:5px; padding:5px; margin:18px 0; border:2px solid var(--ink); border-radius:15px; background:var(--cream,#fff8f3); }
+.login-methods button { min-width:0; border:0; border-radius:10px; padding:10px 8px; color:var(--muted); background:transparent; font:inherit; font-size:13px; font-weight:700; cursor:pointer; transition:background .18s ease,color .18s ease; }
+.login-methods button[aria-pressed="true"] { background:var(--green-soft); color:var(--ink); box-shadow:0 0 0 1.5px var(--ink); }
+.login-methods button:disabled { opacity:.55; cursor:wait; }
+#login-dialog .login-entry-form { text-align:left; margin:20px 0 8px; }
+#login-dialog .login-entry-form label { display:block; margin:0 0 9px; color:var(--ink); font-size:13px; font-weight:700; }
+#login-dialog .login-entry-form input { display:block; width:100%; min-width:0; box-sizing:border-box; margin:0; padding:12px 14px; border:2px solid var(--ink); border-radius:13px; background:#fff; color:var(--ink); font:inherit; }
+#login-dialog .login-entry-form input:focus { outline:none; box-shadow:0 0 0 3px #a5f9b9; }
+#login-dialog .login-entry-form small { display:block; margin:10px 0 18px; color:var(--muted); font-size:12px; line-height:1.75; }
+#login-dialog .login-entry-form > button { width:100%; margin-top:16px; }
+#login-dialog #login-code { font-size:23px; letter-spacing:5px; }
+#login-code-destination { display:block; margin-top:6px; color:var(--muted); font-size:12px; font-weight:400; }
+.login-code-actions { display:flex; flex-wrap:wrap; gap:12px; }
+.login-code-actions button { flex:1; white-space:nowrap; padding:11px 12px; font-size:13px; }
+#login-dialog form button:disabled { opacity:.55; cursor:wait; }
 .toast { background: #fff; color: var(--ink); border: 2px solid var(--ink); border-radius: 13px; box-shadow: 4px 5px 0 var(--ink); font-size: 13px; max-width: calc(100vw - 48px); line-height: 1.7; }
 .toast.error { background: var(--pink); color: #682b32; }
 .connection.offline { color: #a03949; }
