@@ -2,6 +2,12 @@
 .github
 data
 config.json
+config.json.tmp
+logs
+.backups
+.maintenance.json*
+.cleanup-jobs
+*.acb
 .web-users.json*
 .admin-profile.json*
 .system-settings.json*
@@ -23,3 +29,5 @@ venv
 *.log
 .*-state.json*
 tests
+*.acb.tmp
+.login-history.json*

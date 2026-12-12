@@ -9,7 +9,7 @@ const env = { ...process.env, TMPDIR: scratch, TEMP: scratch, TMP: scratch, PYTH
 const localPython = path.join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
 const python = process.env.PYTHON_BIN || (fs.existsSync(localPython) ? localPython : process.platform === 'win32' ? 'python' : 'python3');
 env.PYTHON_BIN = python;
-for (const key of ['DATABASE_URL','PGHOST','PGPORT','PGDATABASE','PGUSER','PGPASSWORD','PGOPTIONS']) delete env[key];
+for (const key of ['BACKUP_KEY','ADMIN_TOTP_SECRET','DATABASE_URL','PGHOST','PGPORT','PGDATABASE','PGUSER','PGPASSWORD','PGOPTIONS']) delete env[key];
 let failed = false;
 try {
   for (const name of fs.readdirSync(__dirname).sort()) {

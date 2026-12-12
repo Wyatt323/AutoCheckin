@@ -132,35 +132,39 @@ async function createDatabase({ dataDir, parseConfig, pool: suppliedPool } = {})
     }
     await client.query('COMMIT');
     if (importedCount !== null) console.log(`旧数据迁移完成：${importedCount} 项；源文件已保留。`);
-    for (const row of (await client.query('SELECT key, value FROM autocheckin_documents')).rows) documents.set(row.key, row.value);
+    for (const row of (await client.query("SELECT key, value FROM autocheckin_documents WHERE key NOT LIKE '%cleanup-job:%'")).rows) documents.set(row.key, row.value);
     if (!documents.has('config')) throw new Error('数据库中缺少配置，请检查首次迁移的数据目录');
   } catch (error) {
     failed = true;
     if (client) await client.query('ROLLBACK').catch(() => {});
     throw error;
   } finally { client?.release(); if (failed) await pool.end(); }
-  let queue = Promise.resolve();
-  function enqueue(operation) {
-    const result = queue.then(operation);
-    queue = result.catch(() => {});
+  // Keep reads and writes for each document ordered, without blocking other tenants.
+  const queues = new Map();
+  function enqueue(key, operation) {
+    const result = (queues.get(key) || Promise.resolve()).then(operation);
+    const tail = result.catch(() => {}).finally(() => {
+      if (queues.get(key) === tail) queues.delete(key);
+    });
+    queues.set(key, tail);
     return result;
   }
   function write(key, value) {
     const serialized = JSON.stringify(value);
-    return enqueue(async () => {
+    return enqueue(key, async () => {
       await pool.query('INSERT INTO autocheckin_documents(key, value) VALUES($1, $2::jsonb) ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()', [key, serialized]);
-      documents.set(key, JSON.parse(serialized));
+      if (!key.includes('cleanup-job:')) documents.set(key, JSON.parse(serialized));
     });
   }
   function refresh(key) {
     // A slow SELECT must not overwrite a newer write in the shared cache.
-    return enqueue(async () => {
+    return enqueue(key, async () => {
       const result = await pool.query('SELECT value FROM autocheckin_documents WHERE key = $1', [key]);
       if (result.rows.length) documents.set(key, result.rows[0].value); else documents.delete(key);
       return documents.get(key);
     });
   }
-  return { read:key => documents.get(key), write, refresh, keys:() => [...documents.keys()], async close() { await queue; await pool.end(); } };
+  return { read:key => documents.get(key), write, refresh, keys:() => [...documents.keys()], async close() { await Promise.all(queues.values()); await pool.end(); } };
 }
 function scopedStore(store, prefix) {
   if (!store) return null;

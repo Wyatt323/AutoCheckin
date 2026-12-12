@@ -206,10 +206,16 @@ async def login(account, data_dir, *, client_factory=None, password_reader=read_
     users = config.get("telegram", {}).get("users", config.get("users", []))
     user = next(u for u in users if (u.get("session") or u.get("name")) == account)
     api_id, api_hash = resolve_credentials(config, user)
+    # Telethon creates the SQLite file before login is complete. Cancellation or
+    # a failed connection must not turn a new account into a verified session.
+    pending = Path(data_dir) / f"{account}.session-pending"
+    if not (Path(data_dir) / f"{account}.session").exists():
+        pending.touch(mode=0o600)
     client = (client_factory or TelegramClient)(str(Path(data_dir) / account), api_id, api_hash, device_model="AutoCheckin Web", **telegram_proxy_kwargs(user))
     try:
         await asyncio.wait_for(client.connect(), 30)
         if not await client.is_user_authorized():
+            pending.touch(mode=0o600)
             if profile_only:
                 emit("error")
                 return 2
@@ -223,6 +229,7 @@ async def login(account, data_dir, *, client_factory=None, password_reader=read_
             if not await client.is_user_authorized():
                 emit("error", message="登录超时，请重试")
                 return 2
+        pending.unlink(missing_ok=True)
         try:
             await save_profile(client, account, data_dir)
         except Exception:

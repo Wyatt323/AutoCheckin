@@ -11,6 +11,11 @@
       tools = document.createElement('div');
       tools.className = 'rule-list-tools';
       tools.innerHTML = '<small data-rule-count></small><div><button type="button" class="text-link" data-rules-expand>全部展开</button><button type="button" class="text-link" data-rules-collapse>全部收起</button></div>';
+      if (/^(message|forward|checkin):/.test(cards[0].dataset.ruleKey)) {
+        const manage = document.createElement('button');manage.type='button';manage.className='text-link';
+        manage.dataset.bulkRules='';manage.textContent='批量管理';
+        tools.querySelector('div').prepend(manage);
+      }
       list.prepend(tools);
     }
     const count = cards.filter(card => card.dataset.expanded === 'true').length;
@@ -75,6 +80,7 @@
       const saveActions = document.createElement('div');
       saveActions.className = 'rule-card-save-actions';
       saveActions.innerHTML = `<small>配置有修改时可保存${head.querySelector('input[type="checkbox"]') ? ' · 启用开关即时生效' : ''}</small><button type="button" class="primary-btn" data-rule-save>保存规则</button>`;
+      if (!key.startsWith('packet:')) saveActions.querySelector('button').insertAdjacentHTML('beforebegin','<button type="button" class="text-link" data-rule-copy>复制规则</button>');
       content.append(saveActions);
     }
     const heading = card.querySelector('[data-rule-title]');

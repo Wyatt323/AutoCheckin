@@ -6,7 +6,7 @@ function beijingParts(date) {
   return new Date(date.getTime() + 8 * 3600000).toISOString().slice(0, 16);
 }
 
-function createScheduler({ root, readConfig, runAccount, isBusy, store = null, now = () => new Date(), rng = Math.random, intervalMs = 1000, parallelAccounts = false }) {
+function createScheduler({ root, readConfig, runAccount, isBusy, store = null, now = () => new Date(), rng = Math.random, intervalMs = 1000, parallelAccounts = false, hasStarted = null }) {
   const file = path.join(root, '.checkin-schedule-state.json');
   let state = { claimed: {}, pending: [], events: [], planned: {} };
   let saved;
@@ -15,12 +15,21 @@ function createScheduler({ root, readConfig, runAccount, isBusy, store = null, n
     if (loaded && typeof loaded === 'object') {
       if (loaded.claimed && typeof loaded.claimed === 'object' && !Array.isArray(loaded.claimed)) state.claimed = loaded.claimed;
       if (Array.isArray(loaded.pending)) state.pending = loaded.pending.filter(item => item && typeof item.key === 'string' && typeof item.account === 'string');
+      if (loaded.launching?.key && typeof loaded.launching.account === 'string') state.launching = loaded.launching;
       if (loaded.planned && typeof loaded.planned === 'object') state.planned = loaded.planned;
       if (Array.isArray(loaded.events)) state.events = loaded.events.slice(-30);
     }
   } catch (error) { if (error.code !== 'ENOENT') console.error('读取签到计划状态失败:', error); }
   // Keep a committed snapshot: a failed write must not consume an occurrence in memory.
   saved = JSON.stringify(state);
+  // The execution record is committed before the worker can contact Telegram.
+  // Unknown history is never grounds to replay an occurrence.
+  function recoverLaunch() {
+    if (!state.launching) return;
+    const item = state.launching;
+    if (hasStarted?.(item.key) === false && !state.pending.some(p => p.key === item.key)) state.pending.unshift(item);
+    delete state.launching;
+  }
   let hasFile = store ? Boolean(store.read('checkin-state')) : fs.existsSync(file);
   let timer = null;
   let ticking = false;
@@ -51,6 +60,7 @@ function createScheduler({ root, readConfig, runAccount, isBusy, store = null, n
     if (ticking) return;
     ticking = true;
     try {
+      recoverLaunch();
       const current = now();
       const minute = beijingParts(current);
       const users = readConfig().telegram?.users || [];
@@ -102,13 +112,15 @@ function createScheduler({ root, readConfig, runAccount, isBusy, store = null, n
       for (const key of Object.keys(state.planned)) if (!valid.has(key)) delete state.planned[key];
       await persist();
       for (let started = 0; started < (parallelAccounts ? users.length : 1); started++) {
-        const index = state.pending.findIndex(item => !isBusy(item.account));
+        const index = state.pending.findIndex(item => (!item.retryAt || item.retryAt <= current.getTime()) && !isBusy(item.account));
         if (index < 0) break;
         const [item] = state.pending.splice(index, 1);
+        state.launching = item;
         await persist();
         // A manual run/login can reserve the workspace while dequeue is committed.
         // Restore the occurrence instead of treating contention as a startup failure.
         if (isBusy(item.account)) {
+          delete state.launching;
           state.pending.splice(index, 0, item);
           await persist();
           continue;
@@ -116,7 +128,14 @@ function createScheduler({ root, readConfig, runAccount, isBusy, store = null, n
         try {
           await runAccount(item.account, item.bot || null, item);
           event(item.bot ? `${item.bot} 独立签到已启动` : '定时签到已启动', 'info', item.account);
-        } catch (error) { event(`定时签到启动失败：${error.message}`, 'error', item.account); }
+        } catch (error) {
+          const delay = [10, 30, 60][item.retries || 0];
+          if (error.beforeLaunch && delay) {
+            state.pending.push({...item, retries:(item.retries || 0)+1, retryAt:now().getTime()+delay*1000});
+            event(`签到未启动，${delay} 秒后重试：${error.message}`, 'warning', item.account);
+          } else event(`定时签到启动失败：${error.message}`, 'error', item.account);
+        }
+        delete state.launching;
         await persist();
       }
     } catch (error) { console.error('签到计划检查失败:', error); }

@@ -1,4 +1,4 @@
-let config = null;
+let config = null, committedConfig = null, configVersion = null;
 document.querySelector('#admin-logout')?.addEventListener('click', async () => {
   try {
     await api('/api/auth/logout', { method: 'POST', body: '{}' });
@@ -110,6 +110,8 @@ function toast(message, error = false) {
 }
 
 async function api(url, options = {}) {
+  const writesConfig = ['/api/config','/api/rules'].includes(url) && options.method;
+  if (writesConfig && configVersion) options.headers = {...options.headers, 'X-Config-Version':configVersion};
   const response = await fetch(url, { ...options, headers: { 'Content-Type': 'application/json', ...(options.headers || {}) } });
   if (response.status === 401) {
     document.body.style.visibility = 'hidden';
@@ -119,10 +121,12 @@ async function api(url, options = {}) {
   const data = await response.json();
   if (data.mustChangePassword) { location.replace('/password'); throw new Error('请先修改密码'); }
   if (!response.ok) throw new Error(data.error || '请求失败');
+  if (writesConfig && data.configVersion) configVersion = data.configVersion;
   return data;
 }
 
 function navigate(view, keepAccount = false, logAccount = null) {
+  if (savingConfig && !togglingRuleKey && !savingRuleKey) { toast('正在保存配置，请稍候'); return; }
   if (['users','audit','admin-global-settings'].includes(view) && typeof webUser !== 'undefined' && webUser?.role !== 'admin') view = 'overview';
   if(typeof settingsNavigationAllowed==='function' && !settingsNavigationAllowed(view))return;
   if (view === 'bots') { openCheckinFeature(); return; }
@@ -137,6 +141,8 @@ function navigate(view, keepAccount = false, logAccount = null) {
   window.UIControls?.close();
   if (config) readEditors();
   currentView = view;
+  window.showStorage?.();
+  window.refreshDashboard?.(true);
   if (config && view === 'accounts') renderConfig();
   if (view === 'activity' && typeof setRunLogScope === 'function') setRunLogScope(logAccount);
   $$('.nav-item').forEach(item => {
@@ -259,12 +265,13 @@ function renderConfig() {
   const aiScope=config.systemProviderId ? `指定提供商 · ${activeAI[0]?.source==='personal' ? '我的服务' : '管理员服务'}` : config.system?.sources?.ai==='personal' ? '我的 AI 配置' : '继承管理员配置';
   $('#system-ai-summary').textContent=activeAI.length ? `${aiScope} · ${activeAI.map(p=>p.name).join('、')}` : config.systemProviderId ? '所选提供商已不可用，请重新选择并保存。' : '尚未配置 AI 提供商，请在上方添加，或由管理员配置项目默认服务。';
   $('#account-list').innerHTML = config.users.map((user, index) => {
-    return `<article class="account-tile" data-account-index="${index}"><button type="button" class="account-tile-main" data-open-account="${index}" data-section="settings"><span class="account-tile-top"><span class="account-tile-avatar">${accountAvatar(user)}</span><span class="account-tile-title"><strong>${escapeHtml(user.name || '新账号')}</strong><small>${escapeHtml(user.profile?.username ? `@${user.profile.username}` : user.session || '待设置 Session')}</small></span><span class="account-health ${user.sessionReady ? 'ready' : 'pending'}">${user.sessionReady ? '● 正常' : '○ 待登录'}</span></span><span class="account-tile-info"><span><small>Telegram 用户 ID</small><strong>${escapeHtml(user.profile?.userId || (user.sessionReady ? '待同步' : '登录后获取'))}</strong></span><span><small>数据中心 DC</small><strong title="当前 Telegram Session 连接的数据中心">${user.profile?.dcId ? `DC ${escapeHtml(user.profile.dcId)}` : '—'}</strong></span><span><small>签到 Bot</small><strong>${user.bots.length} 个</strong></span><span><small>资料更新</small><strong>${user.profile?.updatedAt ? escapeHtml(formatDate(user.profile.updatedAt)) : '尚未同步'}</strong></span></span><span class="account-tile-activity"><span>签到状态</span><strong></strong><small></small></span></button><div class="account-tile-actions"><button type="button" data-login-account="${index}" title="Telegram 登录">${lineIcon('login')}<span>登录</span></button><button type="button" data-open-account="${index}" data-section="messages" title="定时消息">${lineIcon('message')}<span>消息</span></button><button type="button" data-open-account="${index}" data-section="logs" title="账号运行日志">${lineIcon('log')}<span>日志</span></button><button type="button" data-profile-account="${index}" ${!user.sessionReady ? 'disabled' : ''} title="同步 Telegram 头像、用户 ID 和 DC">${lineIcon('refresh')}<span>同步资料</span></button><button type="button" data-open-account="${index}" data-section="settings" title="账号资料">${lineIcon('edit')}<span>资料</span></button></div></article>`;
+    return `<article class="account-tile" data-account-index="${index}"><button type="button" class="account-tile-main" data-open-account="${index}" data-section="settings"><span class="account-tile-top"><span class="account-tile-avatar">${accountAvatar(user)}</span><span class="account-tile-title"><strong>${escapeHtml(user.name || '新账号')}</strong><small>${escapeHtml(user.profile?.username ? `@${user.profile.username}` : user.session || '待设置 Session')}</small></span><span class="account-health ${user.sessionReady && (!user.sessionStatus || user.sessionStatus==='verified') ? 'ready' : 'pending'}">${({unverified:'○ 待验证',offline:'○ 离线',login_required:'○ 待登录'})[user.sessionStatus] || (user.sessionReady ? '● 正常' : '○ 待登录')}</span></span><span class="account-tile-info"><span><small>Telegram 用户 ID</small><strong>${escapeHtml(user.profile?.userId || (user.sessionReady ? '待同步' : '登录后获取'))}</strong></span><span><small>数据中心 DC</small><strong title="当前 Telegram Session 连接的数据中心">${user.profile?.dcId ? `DC ${escapeHtml(user.profile.dcId)}` : '—'}</strong></span><span><small>签到 Bot</small><strong>${user.bots.length} 个</strong></span><span><small>资料更新</small><strong>${user.profile?.updatedAt ? escapeHtml(formatDate(user.profile.updatedAt)) : '尚未同步'}</strong></span></span><span class="account-tile-activity"><span>签到状态</span><strong></strong><small></small></span></button><div class="account-tile-actions"><button type="button" data-login-account="${index}" title="Telegram 登录">${lineIcon('login')}<span>登录</span></button><button type="button" data-open-account="${index}" data-section="messages" title="定时消息">${lineIcon('message')}<span>消息</span></button><button type="button" data-open-account="${index}" data-section="logs" title="账号运行日志">${lineIcon('log')}<span>日志</span></button><button type="button" data-profile-account="${index}" ${!user.sessionReady ? 'disabled' : ''} title="同步 Telegram 头像、用户 ID 和 DC">${lineIcon('refresh')}<span>同步资料</span></button><button type="button" data-open-account="${index}" data-section="settings" title="账号资料">${lineIcon('edit')}<span>资料</span></button></div></article>`;
   }).join('') || '<div class="automation-empty">还没有账号。点击右上角添加账号。</div>';
   SortableLists.mount($('#account-list'),{scope:'accounts',selector:'.account-tile',
     key:card=>config.users[Number(card.dataset.accountIndex)]?.session,
     label:card=>config.users[Number(card.dataset.accountIndex)]?.name || '账号',
     handleTarget:card=>{let bar=card.querySelector('.account-sort-bar');if(!bar){bar=document.createElement('div');bar.className='account-sort-bar';bar.innerHTML='<small>账号排序</small>';card.prepend(bar);}return bar;}});
+  window.refreshDashboard?.();
   if (selectedAccountIndex !== null && !config.users[selectedAccountIndex]) selectedAccountIndex = null;
   $('#account-overview').hidden = selectedAccountIndex !== null;
   $('#account-detail').hidden = selectedAccountIndex === null;
@@ -494,6 +501,14 @@ async function toggleRuleEnabled(card, input) {
   }
 }
 function rememberSavedRule(context, rule) {
+  const saved = allRuleContexts(committedConfig).find(item=>item.key===context.key);
+  if (saved) saved.list.splice(saved.list.indexOf(saved.rule),1,...(rule ? [structuredClone(rule)] : []));
+  else if (rule && committedConfig) {
+    const list = context.kind === 'checkin' ? committedConfig.users.find(u=>u.session===context.account)?.checkinSchedules
+      : context.kind === 'cleanup' ? (committedConfig.plugins ||= {zeroSpeakers:[]}).zeroSpeakers
+      : (committedConfig.automations[({message:'schedules',forward:'forwardPins',packet:'redPackets'})[context.kind]] ||= []);
+    list?.push(structuredClone(rule));
+  }
   if (rule) savedRuleSettings.set(context.key,ruleSignature(rule));else savedRuleSettings.delete(context.key);
   if (context.kind === 'cleanup') {
     if (rule) savedCleanupRules.set(context.id,cleanupSignature(rule));else savedCleanupRules.delete(context.id);
@@ -768,15 +783,83 @@ function readEditors() {
   });
 }
 
+// Project only the active editor onto the last server snapshot. Unsaved fields
+// from hidden editors must never be submitted by another page's Save button.
+function prepareSave() {
+  const payload = structuredClone(committedConfig);
+  const checkin = currentView === 'features';
+  const messages = currentView === 'accounts' && selectedAccountIndex !== null && accountSection === 'messages';
+  const account = currentView === 'accounts' && !messages;
+  const selected = config.users[checkin ? checkinAccountIndex : selectedAccountIndex];
+  const details = ['name','session','proxyId','apiId','apiHash','clearApiHash','useGlobalCredentials'];
+  const signing = ['bots','checkinSchedules','botSource','dialogFolder','checkinRetry'];
+  const savedFields = new Map();
+  const sourceUsers = [];
+  const sessions = new Map();
+  if (currentView === 'ai') {
+    payload.systemProviderId = config.systemProviderId;
+    payload.useSystemAI = true;
+  } else {
+    payload.users = [];
+    for (const draft of config.users) {
+      const existing = committedConfig.users.find(u=>u.sourceIndex===draft.sourceIndex && draft.sourceIndex>=0);
+      const editAccount = account && (!selected || draft===selected);
+      if (!existing && !editAccount && draft!==selected) continue;
+      const fields = [...(editAccount || !existing ? details : []), ...(checkin && draft===selected ? signing : [])];
+      const item = existing ? structuredClone(existing) : {sourceIndex:-1,bots:[],checkinSchedules:[],dialogFolder:''};
+      for (const field of fields) item[field] = structuredClone(draft[field]);
+      sessions.set(existing?.session ?? draft.session,item.session);
+      savedFields.set(draft,fields); sourceUsers.push(draft); payload.users.push(item);
+    }
+    for (const list of [...Object.values(payload.automations),payload.plugins?.zeroSpeakers]) {
+      if (!Array.isArray(list)) continue;
+      for (let i=list.length-1;i>=0;i--) {
+        if (!sessions.has(list[i].account)) list.splice(i,1);
+        else list[i].account=sessions.get(list[i].account);
+      }
+    }
+    if (messages) {
+      const target = payload.users[sourceUsers.indexOf(selected)];
+      if (selected.session !== target.session) throw Error('请先保存账号资料中的 Session 修改');
+      const drafts = config.automations.schedules.filter(r=>r.account===selected.session);
+      const saved = payload.automations.schedules;
+      const byId = new Map(drafts.map(r=>[r.id,r]));
+      payload.automations.schedules = saved.map(r=>byId.get(r.id) || r).concat(drafts.filter(r=>!saved.some(old=>old.id===r.id)));
+    }
+  }
+  return {payload, apply(server) {
+    const drafts = config;
+    config = server; committedConfig = structuredClone(server);
+    rememberSavedCheckinSettings();
+    config = drafts;
+    config.system = server.system;
+    if (!account && !messages && !checkin) config.systemProviderId = server.systemProviderId;
+    for (const [i,draft] of sourceUsers.entries()) {
+      const result = server.users[i];
+      for (const key of [...savedFields.get(draft),'sourceIndex','sessionReady','sessionStatus','profile','hasApiHash','discoveredBots']) {
+        if (key in result) draft[key]=result[key]; else delete draft[key];
+      }
+    }
+    if (messages) {
+      const normalized = new Map(server.automations.schedules.map(r=>[r.id,r]));
+      config.automations.schedules = config.automations.schedules.map(r=>r.account===selected.session ? normalized.get(r.id) || r : r);
+    }
+  }};
+}
+
 async function saveConfig() {
   if (savingConfig) return;
   savingConfig = true;
   readEditors();
   $$('.save-btn').forEach(button => { button.disabled = true; });
   try {
-    const data = await api('/api/config', { method:'POST', body:JSON.stringify(config) });
-    config = data.config;
-    rememberSavedCheckinSettings();
+    const save = prepareSave();
+    const editingPane = $('.view.active');
+    editingPane.inert = true;
+    let data;
+    try { data = await api('/api/config', { method:'POST', body:JSON.stringify(save.payload) }); }
+    finally { editingPane.inert = false; }
+    save.apply(data.config);
     automationState = data.automation;
     checkinSchedulerState = data.checkinScheduler;
     RuleCards.collapseAll();
@@ -845,6 +928,7 @@ async function poll() {
     renderRun();
     renderAutomationState();
     renderCheckinStatus();
+    window.refreshDashboard?.();
     const connection = $('.connection');
     if (connection) { connection.classList.remove('offline'); connection.title = '服务连接正常'; }
     const connectionLabel = $('#connection-label');
@@ -1060,6 +1144,8 @@ $('#today').textContent = new Date().toLocaleDateString('zh-CN', { year:'numeric
   try {
     const data = await api('/api/state');
     config = data.config;
+    committedConfig = structuredClone(config);
+    configVersion = data.configVersion;
     await SortableLists.load();
     rememberSavedCheckinSettings();
     receiveRunState(data);
@@ -1072,7 +1158,12 @@ $('#today').textContent = new Date().toLocaleDateString('zh-CN', { year:'numeric
     renderAutomationState();
     restoreLocationRoute();
     if (!pythonVersion) toast('未检测到 Python，配置可编辑，运行需安装 Python 环境', true);
-    const statePollTimer = setInterval(() => { if (!document.hidden) poll(); }, 2000);
+    let idleTicks = 0;
+    const statePollTimer = setInterval(() => {
+      if (document.hidden) return;
+      const interactive = runBusy() || currentView !== 'overview' || document.querySelector('dialog[open]');
+      if (interactive || idleTicks++ % 5 === 0) poll();
+    }, 2000);
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) poll();
       schedulePeerLookup();

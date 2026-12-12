@@ -23,6 +23,15 @@ class RandomTimeTests(unittest.TestCase):
         self.now = dt.datetime(2028, 1, 1, 8, tzinfo=worker.CHINA_TIME)
         self.rule = {'id':'same_id','account':'a','repeat':'daily','timeMode':'random','rangeStart':'09:00:01','rangeEnd':'09:00:03'}
 
+    def test_message_retention(self):
+        current = json.dumps(['a', 'id', '2028-01-01'])
+        sent = {current: 1, 'a|09:00|2027-12-31T23:59': 2, 'a|09:00|2026-03-01': 3,
+                json.dumps(['b', 'id', '2027-12-20']): 4, 'unknown': 5}
+        retry = {'old': 0, 'later': float('inf')}
+        worker.prune_message_history(sent, retry, self.now)
+        self.assertEqual(list(sent.values()), [1, 2, 5])
+        self.assertEqual(list(retry), ['later'])
+
     def test_plans(self):
         plans, claimed = {}, {}
         rules = [self.rule, {**self.rule, 'account':'b'}]

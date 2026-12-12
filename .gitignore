@@ -1,4 +1,9 @@
 config.json
+config.json.tmp
+logs/
+.backups/
+.maintenance.json*
+*.acb
 .web-users.json*
 .admin-profile.json*
 .system-settings.json*
@@ -26,3 +31,5 @@ __pycache__/
 !.env.example
 *.log
 autocheckin-backup*.sql*
+*.acb.tmp
+.login-history.json*

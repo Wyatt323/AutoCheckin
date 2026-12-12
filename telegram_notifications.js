@@ -47,7 +47,7 @@ async function createTelegramNotifications({dataDir,store=null,fetchImpl=fetch,n
     queue=pending.catch(()=>{});return pending;
   }
   function view() {
-    return {enabled:data.settings.enabled,chatId:data.settings.chatId,hasToken:Boolean(data.settings.token),deliveries:data.jobs.slice().sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt))).slice(0,20).map(job=>({id:job.id,account:job.account,kind:job.kind,state:job.state,attempts:job.attempts,createdAt:job.createdAt,finishedAt:job.finishedAt,error:job.error || ''}))};
+    return {enabled:data.settings.enabled,chatId:data.settings.chatId,hasToken:Boolean(data.settings.token),deliveries:data.jobs.slice().sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt))).slice(0,20).map(job=>({id:job.id,account:job.account,kind:job.kind,state:job.state,canRetry:job.state==='failed' && Boolean(job.text) && data.settings.enabled,attempts:job.attempts,createdAt:job.createdAt,finishedAt:job.finishedAt,error:job.error || ''}))};
   }
   async function update(input) {
     if (!input || typeof input.enabled !== 'boolean') throw Error('通知配置格式不正确');
@@ -60,7 +60,7 @@ async function createTelegramNotifications({dataDir,store=null,fetchImpl=fetch,n
       if (input.enabled && (!token || !chatId)) throw Error('请填写 Bot Token 和接收 Chat ID');
       const changed=token!==next.settings.token || chatId!==next.settings.chatId || !input.enabled;
       next.settings={enabled:input.enabled,token,chatId};
-      if (changed) for(const job of next.jobs) if(job.state==='pending'){job.state='cancelled';job.finishedAt=new Date(now()).toISOString();delete job.text;}
+      if (changed) for(const job of next.jobs) if(['pending','failed'].includes(job.state)){job.state='cancelled';job.finishedAt=new Date(now()).toISOString();delete job.text;}
     });return view();
   }
   async function enqueue(id,text,{account=null,kind='scheduled'}={}) {
@@ -102,7 +102,7 @@ async function createTelegramNotifications({dataDir,store=null,fetchImpl=fetch,n
           const item=next.jobs.find(item=>item.id===job.id);item.error=failure?.message || '';
           if(failure?.retry && item.attempts<3 && next.settings.enabled && next.settings.token===settings.token && next.settings.chatId===settings.chatId) {
             item.state='pending';item.nextAt=now()+failure.wait*1000;
-          } else {item.state=failure ? 'failed' : 'sent';item.finishedAt=new Date(now()).toISOString();delete item.text;}
+          } else {item.state=failure ? 'failed' : 'sent';item.finishedAt=new Date(now()).toISOString();if(!failure || !next.settings.enabled || next.settings.chatId!==settings.chatId || next.settings.token!==settings.token)delete item.text;}
         });
       }
     } catch {console.error('TG 通知状态保存失败，将在下次检查时恢复');}
@@ -112,6 +112,15 @@ async function createTelegramNotifications({dataDir,store=null,fetchImpl=fetch,n
   if(data.jobs.some(job=>job.state==='sending'))await mutate(next=>{for(const job of next.jobs)if(job.state==='sending'){job.state=job.attempts>=3 ? 'failed' : 'pending';job.nextAt=now();job.error='服务重启时通知发送中断';}});
   return {
     view,update,pump,
+    async retry(id) {
+      await mutate(next=>{
+        const item=next.jobs.find(job=>job.id===id);
+        if(!next.settings.enabled || item?.state!=='failed' || !item.text) throw Error('通知无法重发，或已在队列中');
+        if(next.jobs.filter(job=>job.state==='pending').length>=100)throw Error('通知队列已满');
+        Object.assign(item,{state:'pending',attempts:0,nextAt:now(),finishedAt:null,error:''});
+      });
+      void pump();
+    },
     redact:text => data.settings.token ? String(text).split(data.settings.token).join('[已隐藏]') : String(text),
     notifyRun:(record,name)=>record.trigger==='scheduled' ? enqueue(record.id,formatRunResult(record,name),{account:record.account}) : Promise.resolve(false),
     notifyHealth:({id,text,kind})=>enqueue(id,text,{account:null,kind}),

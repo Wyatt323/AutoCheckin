@@ -62,7 +62,9 @@ function runLogGroupsHtml(rows, accountLabel) {
 }
 if (typeof module !== 'undefined') module.exports = { beijingParts, filterRunLogs };
 if (typeof document !== 'undefined') {
-  let runRecords = [], modalRunId = null, lastRevision = -1, polling = false, logScope = null, logRuleScope = null, lastQuery = null;
+  let cursor = '', pageIndex = 0, exportRows = [];
+  const pageSize = 200, outputCache = new WeakMap();
+  let runRecords = [], modalRunId = null, polling = false, logScope = null, logRuleScope = null, lastQuery = null;
   const categories = {checkin:'定时任务', message:'定时消息', forward:'监听转发',plugin:'功能插件',red_packet:'抢红包'};
   const dialog = document.createElement('dialog');
   dialog.id = 'run-log-dialog';
@@ -79,9 +81,22 @@ if (typeof document !== 'undefined') {
   const filters = document.createElement('form');
   filters.id = 'log-filters'; filters.className = 'log-filters';
   filters.innerHTML = `<label>日志分类<select id="log-filter-category"><option value="">全部分类</option>${Object.entries(categories).map(([value,label]) => `<option value="${value}">${label}</option>`).join('')}</select></label><label>账号<select id="log-filter-account"><option value="">所有账号</option><option value="__all__">全部账号（批量执行）</option></select></label><label>日期 · 北京时间<input id="log-filter-date" type="date"></label><label>开始时间<input id="log-filter-start" type="time" step="1"></label><label>结束时间<input id="log-filter-end" type="time" step="1"></label><label>运行状态<select id="log-filter-status"><option value="">所有状态</option>${Object.entries(statusText).map(([value,label]) => `<option value="${value}">${label}</option>`).join('')}</select></label><div class="log-filter-actions"><button class="primary-btn" type="submit">筛选</button><button class="outline-btn" type="reset">重置筛选</button></div><small id="log-scope-hint">定时任务包含账号与 Bot 签到（含手动执行）；按每条日志的北京时间筛选。</small>`;
-  $('#log-console').before(filters);
+  const tools = document.createElement('div');
+  tools.className = 'log-tools';
+  tools.innerHTML = `<input type="search" aria-label="搜索日志" placeholder="搜索账号或日志内容" id="log-search"><button type="button" class="outline-btn" id="log-older">更早</button><span id="log-page"></span><button type="button" class="outline-btn" id="log-newer">更新</button><button type="button" class="outline-btn" id="log-export">导出 TXT</button>`;
+  $('#log-console').before(filters,tools);
+  $('#log-search').addEventListener('input',()=>{pageIndex=0;renderHistory();});
+  $('#log-older').onclick=()=>{pageIndex++;renderHistory();};
+  $('#log-newer').onclick=()=>{pageIndex--;renderHistory();};
+  $('#log-export').onclick=()=>{
+    const text=exportRows.map(row=>{const t=beijingParts(row.time);return `${t.date} ${t.time}  ${labelFor(row)}  ${categories[row.category]}  ${row.text}`;}).join('\n');
+    const link=document.createElement('a'); link.download='AutoCheckin-logs.txt';
+    link.href=URL.createObjectURL(new Blob(['\ufeff',text],{type:'text/plain;charset=utf-8'}));
+    link.click(); setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+  };
+  filters.addEventListener('reset',()=>{pageIndex=0;$('#log-search').value='';});
   filters.addEventListener('submit', event => { event.preventDefault(); renderHistory(); refreshRunLogs(); });
-  filters.addEventListener('input', renderHistory);
+  filters.addEventListener('input', ()=>{pageIndex=0;renderHistory();});
   filters.addEventListener('change', renderHistory);
   filters.addEventListener('reset', () => { setTimeout(() => { $('#log-filter-account').value = logScope || ''; $('#log-filter-category').value = logRuleScope?.category || ''; renderHistory(); if (typeof UIControls !== 'undefined') UIControls.refresh(); }, 0); });
   window.setRunLogScope = (account, rule = null) => {
@@ -102,7 +117,7 @@ if (typeof document !== 'undefined') {
     $('#log-back').hidden = !logScope || accountDialog.contains(historyContent);
     $('#log-error').hidden = true;
     // Drop the previous account's result immediately; revision alone is not a scope identity.
-    runRecords = []; lastRevision = -1; lastQuery = null;
+    runRecords = []; cursor = ''; lastQuery = null;
     renderHistory();
     if (typeof UIControls !== 'undefined') UIControls.refresh();
   };
@@ -148,8 +163,8 @@ if (typeof document !== 'undefined') {
     return `<div class="log-line ${escapeHtml(line.stream)}"><time>${parts ? parts.time : '—'}</time><span>${escapeHtml(line.text)}</span></div>`;
   }
   function setOutput(element, html) {
-    if (element.dataset.output === html) return;
-    element.dataset.output = html;
+    if (outputCache.get(element) === html) return;
+    outputCache.set(element,html);
     if (element.innerHTML === html) return;
     const bottom = element.scrollHeight - element.scrollTop - element.clientHeight < 80;
     element.innerHTML = html;
@@ -167,10 +182,19 @@ if (typeof document !== 'undefined') {
   }
   function renderHistory() {
     const filter = { date: $('#log-filter-date').value, start: $('#log-filter-start').value, end: $('#log-filter-end').value, account: logScope || $('#log-filter-account').value, status: $('#log-filter-status').value, category:logRuleScope?.category || $('#log-filter-category').value,ruleId:logRuleScope?.id };
-    const rows = filterRunLogs(runRecords, filter, config?.users || []);
+    const needle=$('#log-search').value.trim().toLowerCase();
+    const rows = filterRunLogs(runRecords, filter, config?.users || []).filter(row=>!needle || `${labelFor(row)} ${row.text}`.toLowerCase().includes(needle));
+    exportRows=rows;
+    const pages = Math.max(1,Math.ceil(rows.length/pageSize));
+    pageIndex=Math.max(0,Math.min(pages-1,pageIndex));
+    $('#log-older').disabled=pageIndex>=pages-1; $('#log-newer').disabled=pageIndex===0;
+    $('#log-export').disabled=!rows.length;
+    $('#log-page').textContent=`${pageIndex+1} / ${pages}`;
+    const end=rows.length-pageIndex*pageSize;
+    const pageRows=rows.slice(Math.max(0,end-pageSize),end);
     $('#log-count').textContent = `${rows.length} 行 · ${new Set(rows.map(row => row.runId)).size} 条记录`;
     const invalid = filter.start && filter.end && filter.start > filter.end;
-    setOutput($('#log-console'), rows.length ? runLogGroupsHtml(rows, row=>labelFor({...row,bot:null})) : `<div class="log-empty">${invalid ? '开始时间不能晚于结束时间。' : lastQuery === null ? '正在加载日志…' : '没有符合筛选条件的日志。'}</div>`);
+    setOutput($('#log-console'), rows.length ? runLogGroupsHtml(pageRows, row=>labelFor({...row,bot:null})) : `<div class="log-empty">${invalid ? '开始时间不能晚于结束时间。' : lastQuery === null ? '正在加载日志…' : '没有符合筛选条件的日志。'}</div>`);
   }
   function renderModal() {
     if (!dialog.open) return;
@@ -183,7 +207,7 @@ if (typeof document !== 'undefined') {
     setOutput($('#run-log-output'), run.lines.length ? run.lines.map(line => lineHtml(line)).join('') : '<div class="log-empty">等待任务输出…</div>');
   }
   window.openRunLog = run => {
-    modalRunId = run.id;
+    modalRunId = run.id; cursor='';
     const index = runRecords.findIndex(record => record.id === run.id);
     if (index < 0) runRecords.push(run); else runRecords[index] = run;
     $('#run-log-error').textContent = '';
@@ -203,10 +227,15 @@ if (typeof document !== 'undefined') {
     polling = true;
     const query = currentQuery();
     try {
-      const data = await api(`/api/runs${query}`);
-      if (query !== currentQuery()) return;
-      if (lastRevision !== data.revision || lastQuery !== query) { runRecords = data.records; lastRevision = data.revision; lastQuery = query; }
+      const requestedCursor=cursor;
+      const data = await api(`/api/runs${query}`,{headers:{'X-Log-Cursor':lastQuery===query && cursor ? cursor : 'initial'}});
+      if (query !== currentQuery() || requestedCursor!==cursor) return;
       $('#log-error').hidden = true;
+      if (data.unchanged) return;
+      if (data.delta && lastQuery === query) {
+        runRecords = runRecords.filter(r=>r.eventSequence ? r.eventSequence>data.first : !data.replaceRuns).concat(data.records);
+      } else runRecords = data.records;
+      cursor = data.cursor; lastQuery = query;
       updateAccounts(); renderHistory(); renderModal();
     } catch (error) { if (dialog.open) $('#run-log-error').textContent = `日志读取失败：${error.message}`; else { $('#log-error').hidden = false; $('#log-error').textContent = `日志读取失败：${error.message}`; } }
     finally { polling = false; if (query !== currentQuery()) refreshRunLogs(); }

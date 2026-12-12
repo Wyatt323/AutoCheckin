@@ -12,7 +12,12 @@ const { createAutomation, combineCheckinWorkers } = require('./automation');
 const { createScheduler } = require('./checkin_scheduler');
 const { createLoginController } = require('./login');
 const { resolveCredentials, credentialText } = require('./telegram_credentials');
-const { createHash, randomUUID } = require('node:crypto');
+const { createHash, createHmac, randomBytes, randomUUID } = require('node:crypto');
+// Version tokens cover hidden credentials. Keep them opaque and scoped to this server and owner.
+const versionKey = randomBytes(32);
+function versionToken(scope, data) {
+  return createHmac('sha256', versionKey).update(JSON.stringify([scope, data])).digest('hex');
+}
 const { isDeepStrictEqual } = require('node:util');
 
 const ROOT = __dirname;
@@ -51,9 +56,18 @@ function frontendDocument(file) {
 
 function bodyJson(req) {
   return new Promise((resolve, reject) => {
-    let body = '';
-    req.on('data', chunk => { body += chunk; if (body.length > MAX_BODY) { reject(new Error('请求内容过大')); req.destroy(); } });
-    req.on('end', () => { try { resolve(JSON.parse(body || '{}')); } catch { reject(new Error('JSON 格式不正确')); } });
+    const chunks = [];
+    let size = 0;
+    req.on('data', chunk => {
+      size += chunk.length;
+      if (size > MAX_BODY) return reject(Object.assign(new Error('请求内容过大'), {httpStatus:413}));
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (size > MAX_BODY) return;
+      try { resolve(JSON.parse(new TextDecoder('utf-8', {fatal:true}).decode(Buffer.concat(chunks)) || '{}')); }
+      catch { reject(new Error('JSON 格式或字符编码不正确')); }
+    });
     req.on('error', reject);
   });
 }
@@ -135,6 +149,21 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
     catch { return {}; }
   }
 
+  function configVersion(raw = readConfig()) {
+    return versionToken(['config', prefix], raw);
+  }
+  const verifiedAt = new Map();
+  function sessionView(account) {
+    const file = path.join(DATA_ROOT, `${account}.session`);
+    const ready = fs.existsSync(file) && !fs.existsSync(`${file}-pending`);
+    const profile = ready ? profiles.view(account) : null;
+    const observation=health?.lastObservation(account);
+    const confirmed=verifiedAt.get(account) || Date.parse(profile?.updatedAt) || 0;
+    const observed=observation?.at >= confirmed ? observation.status : null;
+    const sessionStatus=!ready || observed==='login_required' ? 'login_required' : observed==='offline' ? 'offline'
+      : observed==='online' || confirmed || profile ? 'verified' : 'unverified';
+    return {sessionReady:ready,sessionStatus,profile};
+  }
   function viewConfig(config) {
     const telegram = config.telegram || {};
     const ai = config.ai || {};
@@ -171,8 +200,7 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
         useGlobalCredentials: !credentialText(user.api_id) && !credentialText(user.api_hash),
         apiIdSource: credentialText(user.api_id) ? 'account' : 'global',
         apiHashSource: credentialText(user.api_hash) ? 'account' : 'global',
-        sessionReady: fs.existsSync(path.join(DATA_ROOT, `${user.session || user.name}.session`)),
-        profile: fs.existsSync(path.join(DATA_ROOT, `${user.session || user.name}.session`)) ? profiles.view(user.session || user.name) : null,
+        ...sessionView(user.session || user.name),
         dialogFolder: user.dialog_folder ?? telegram.dialog_folder ?? '',
         bots: parseBots(('bots' in user || 'bot_groups' in user) ? user : config, user.bot_notes || config.bot_notes || {}).map(bot => ({ ...bot, schedule:user.bot_schedules?.[bot.name] || { enabled:false, time:'09:00' } })),
         discoveredBots: Object.values(readDiscovery(user.session || user.name)).sort((a,b) => String(a.bot).localeCompare(String(b.bot))),
@@ -463,6 +491,17 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
         user.checkin_schedules = enabledOnly ? next : validated;
       };
     } else throw Error('规则类型无效');
+    if (enabledOnly && input.ids) {
+      if (!['forward','message','checkin'].includes(kind) || !Array.isArray(input.ids) || !input.ids.length ||
+          input.ids.length>500 || typeof input.enabled!=='boolean') throw Error('不支持该批量操作');
+      const ids=new Set(input.ids);
+      const selected=rules.filter(r=>ids.has(r.id));
+      if (selected.length!==ids.size || kind==='message' && selected.some(r=>r.account!==input.account)) throw Error('规则已变更，请刷新后重试');
+      const next=rules.map(r=>ids.has(r.id) ? {...r,enabled:input.enabled} : r);
+      assign(next);
+      await persistConfig(original);
+      return next.filter(r=>ids.has(r.id));
+    }
     const index = rules.findIndex(rule => rule.id === id);
     if (remove && index < 0) throw Error('规则不存在或已删除');
     if (enabledOnly && index < 0) throw Error('规则不存在或已删除，请先保存规则');
@@ -539,18 +578,19 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
     });
   }
 
-  async function startRun(account = null, trigger = 'manual', bot = null, ruleId = null) {
+  async function startRun(account = null, trigger = 'manual', bot = null, ruleId = null, occurrence = null) {
     const python = pythonCommand();
     if (!python) throw new Error('未找到 Python。安装 Python 及脚本依赖后，重新启动服务。');
     const config = viewConfig(readConfig());
     const selected = account ? config.users.filter(user => user.session === account) : config.users;
     if (!selected.length) throw new Error(`找不到账号 ${account}`);
     if (!selected.some(user => user.bots.length || user.dialogFolder)) throw new Error('请先在 Bot 管理中添加 Bot 或设置 Telegram 对话分组。');
-    if (selected.some(user => (user.bots.length || user.dialogFolder) && !user.sessionReady)) throw new Error('有配置签到的账号缺少 Session 文件，请先登录 Telegram。');
+    if (selected.some(user => (user.bots.length || user.dialogFolder) && !user.sessionReady)) throw Object.assign(new Error('有配置签到的账号缺少 Session 文件或尚未授权，请先登录 Telegram。'),{needsLogin:true});
     if (bot && (!account || !selected[0].bots.some(item => item.name.toLowerCase() === bot.toLowerCase()))) throw new Error('独立签到 Bot 不在此账号配置中');
     if (bot && selected[0].dialogFolder) throw new Error('当前使用分组轮询，配置列表的独立定时暂不生效');
-    const run = history.create(account, trigger);
+    const run = history.create(account, trigger, 'checkin', true);
     if (ruleId) run.ruleId = ruleId;
+    if (occurrence) run.occurrence = occurrence.key;
     latestRun = run;
     const addLine = (...args) => appendLine(run, ...args);
     run.accounts = selected.map(user => user.session);
@@ -559,12 +599,14 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
     run.botNote = selected[0]?.bots.find(item=>item.name.toLowerCase()===String(bot).toLowerCase())?.note || '';
     try { await history.flush(); if (shuttingDown) throw new Error('服务正在停止'); }
     catch {
+      delete run.occurrence;
       run.state='failed'; run.finishedAt=new Date().toISOString();
       for (const session of run.accounts) run.accountStates[session]='failed';
       history.changed(true);
       throw new Error('执行记录无法保存或服务已停止，本次任务未启动');
     }
     addLine(`使用 ${python.version} 启动${account ? `账号 ${account} 的` : '批量'}${trigger === 'scheduled' ? bot ? ` Bot ${bot} 独立定时` : '定时' : '手动'}签到`, 'system');
+    if (occurrence) occurrence.dispatched = true;
     const spawnCheckin = selectedAccount => spawn(python.name, [...python.prefix, '-u', 'allinone.py', ...(selectedAccount ? ['--account', selectedAccount] : ['--parallel']), ...(bot ? ['--bot', bot] : []), ...(trigger === 'scheduled' ? ['--scheduled'] : [])], {
       cwd: ROOT, env: { ...process.env, ...workerEnv, AUTOCHECKIN_DATA_DIR:DATA_ROOT, AUTOCHECKIN_LOG_JSON:'1', PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']
     });
@@ -663,7 +705,7 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
     return run;
   }
 
-  async function reserveAndLaunch(account = null, trigger = 'manual', bot = null, ruleId = null) {
+  async function reserveAndLaunch(account = null, trigger = 'manual', bot = null, ruleId = null, occurrence = null) {
     if (shuttingDown || editingConfig || login.active()) throw new Error('配置保存、服务停止或登录任务正在运行');
     const users = viewConfig(readConfig()).users;
     const accounts = (account ? users.filter(user => user.session === account) : users).map(user => user.session);
@@ -680,7 +722,7 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
       // same Session twice, and do not pause listeners for unrelated accounts.
       if(accounts.some(session=>automationAccounts().includes(session)) && !['starting','running'].includes(automation.getState().status))await automation.stop();
       if (shuttingDown) throw new Error('当前用户工作空间已关闭');
-      const record = await startRun(account, trigger, bot, ruleId);
+      const record = await startRun(account, trigger, bot, ruleId, occurrence);
       started = true;
       return record;
     } finally {
@@ -689,8 +731,8 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
     }
   }
 
-  function launchRun(account = null, trigger = 'manual', bot = null, ruleId = null) {
-    const operation = reserveAndLaunch(account, trigger, bot, ruleId);
+  function launchRun(account = null, trigger = 'manual', bot = null, ruleId = null, occurrence = null) {
+    const operation = reserveAndLaunch(account, trigger, bot, ruleId, occurrence);
     launches.add(operation);
     operation.finally(() => launches.delete(operation)).catch(() => {});
     return operation;
@@ -704,7 +746,7 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
       if (record.finishedAt) nextRunAt.set(session, Math.max(nextRunAt.get(session) || 0, Date.parse(record.finishedAt) + 5000));
     }
   }
-  login = createLoginController({ workerEnv, root: ROOT, dataDir: DATA_ROOT, readConfig:effectiveConfig, pythonCommand, isBusy: () => busy() || shuttingDown, stopAutomation: () => automation.stop(), resumeAutomation: () => { if (!shuttingDown) automation.start(); }, onComplete:async account => { if (database) await database.refresh(`profile:${discoveryKey(account)}`); } });
+  login = createLoginController({ workerEnv, root: ROOT, dataDir: DATA_ROOT, readConfig:effectiveConfig, pythonCommand, isBusy: () => busy() || shuttingDown, stopAutomation: () => automation.stop(), resumeAutomation: () => { if (!shuttingDown) automation.start(); }, onComplete:async account => { verifiedAt.set(account,Date.now()); if (database) await database.refresh(`profile:${discoveryKey(account)}`); } });
   health=await require('./health_monitor').createHealthMonitor({dataDir:DATA_ROOT,store:database,
     readAccounts:()=>viewConfig(readConfig()).users.map(user=>({session:user.session,name:user.name,sessionReady:user.sessionReady,proxyId:user.proxyId})),
     readProxies:()=>{const settings=systemSettings.read();return settings.proxies.filter(proxy=>proxy.id===settings.default_proxy_id || (readConfig().telegram?.users || []).some(user=>user.proxy_id===proxy.id));},
@@ -716,9 +758,14 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
     notify:event=>notifications.notifyHealth(event),recoverAutomation:()=>{if(!busy() && !login.active() && !shuttingDown)automation.recover();},
     testProxy:async proxy=>{if(networkChanging() || shuttingDown)return {skipped:true};const started=performance.now();const response=await outgoingNetwork.withProxy(proxy,()=>outgoingNetwork.fetch('https://api.telegram.org/bot0:0/getMe',{redirect:'error'}));return {ok:response.status<500 && response.status!==407,latencyMs:Math.round(performance.now()-started)};}});
   automation.configure({ workerEnv, root: ROOT, dataDir: DATA_ROOT, store:database, readConfig, pythonCommand, onEvent:event => {history.appendEvent(event);health.observe(event);}, onHealth:event=>health.observe(event),retryLimit:()=>health.retryLimit(),canRun: () => !busy() && !login.active() && !shuttingDown });
-  scheduler = createScheduler({ root: DATA_ROOT, store:database, readConfig, parallelAccounts:true, runAccount: async (account, bot, occurrence) => {
-    try {await launchRun(account, 'scheduled', bot, occurrence.ruleId);}
+  scheduler = createScheduler({ root: DATA_ROOT, store:database, readConfig, parallelAccounts:true, hasStarted:key => history.hasOccurrence(key), runAccount: async (account, bot, occurrence) => {
+    const attempt = {key:occurrence.key};
+    try {await launchRun(account, 'scheduled', bot, occurrence.ruleId, attempt);}
     catch(error) {
+      if (!attempt.dispatched && !error.needsLogin && !shuttingDown && (occurrence.retries || 0) < 3) {
+        error.beforeLaunch = true;
+        throw error;
+      }
       if(!shuttingDown) {
         const time=new Date().toISOString(), name=viewConfig(readConfig()).users.find(user=>user.session===account)?.name;
         await notifications.notifyRun({id:'startup:'+occurrence.key,account,bot,trigger:'scheduled',state:'startup_failed',startedAt:time,finishedAt:time},name).catch(()=>console.error('定时启动失败通知入队失败'));
@@ -799,6 +846,10 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
           if(req.method==='PUT')return send(res,200,{notifications:await notifications.update(await bodyJson(req))});
           return send(res,405,{error:'不支持的请求'});
         }
+        if(url.pathname==='/api/notifications/retry' && req.method==='POST') {
+          await notifications.retry((await bodyJson(req)).id);
+          return send(res,202,{notifications:notifications.view()});
+        }
         if(url.pathname==='/api/notifications/test' && req.method==='POST') {
           await notifications.test();return send(res,202,{ok:true,notifications:notifications.view()});
         }
@@ -847,33 +898,45 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
           if (url.pathname === '/api/login/password') return send(res, 200, { login: login.password(input.id, input.password) });
           if (url.pathname === '/api/login/cancel') return send(res, 200, { login: login.cancel(input.id) });
         }
-        if (req.method === 'GET' && url.pathname === '/api/runs') return send(res, 200, history.snapshot({account:url.searchParams.get('account') || '', category:url.searchParams.get('category') || '',ruleId:url.searchParams.get('ruleId') || ''}));
+        if (req.method === 'GET' && url.pathname === '/api/timeline') {
+          return send(res,200,history.timeline());
+        }
+        if (req.method === 'GET' && url.pathname === '/api/runs') return send(res, 200, history.snapshot({cursor:req.headers['x-log-cursor'] ?? null,account:url.searchParams.get('account') || '', category:url.searchParams.get('category') || '',ruleId:url.searchParams.get('ruleId') || ''}));
         if (req.method === 'GET' && url.pathname === '/api/state') {
           const state = { user: authUser, run:publicRun(latestRun), activeRuns:[...activeRuns.values()].map(job => publicRun(job.run)), busyAccounts:[...reservedAccounts], cleanupRuns:cleanup?.view() || history.snapshot({category:'plugin'}).records.filter(run=>run.plugin==='zeroSpeakers').slice(-20).map(publicRun), automation: automation.getState(), checkinScheduler: scheduler.getState(), python: pythonCommand()?.version || null };
           // Routine polling needs status only; initial load and explicit refresh keep the full response.
-          if (url.searchParams.get('config') !== '0') state.config = viewConfig(readConfig());
+          if (url.searchParams.get('config') !== '0') {
+            const raw = readConfig();
+            state.config = viewConfig(raw); state.configVersion = configVersion(raw);
+          }
           return send(res, 200, state);
         }
         if (['POST','PATCH','DELETE'].includes(req.method) && url.pathname === '/api/rules') {
           const input = await bodyJson(req);
           if (busy() || login.active() || shuttingDown) throw Error('运行或登录期间不能修改配置');
+          if (req.headers['x-config-version'] && req.headers['x-config-version'] !== configVersion()) {
+            return send(res,409,{error:'配置已在其他页面更新。请先复制当前修改，刷新后再保存。'});
+          }
           editingConfig = true;
           try {
             const rule = await saveRule(input,req.method === 'DELETE',req.method === 'PATCH');
             await automation.restart();
-            return send(res,200,{rule,automation:automation.getState(),checkinScheduler:scheduler.getState()});
+            return send(res,200,{rule,configVersion:configVersion(),automation:automation.getState(),checkinScheduler:scheduler.getState()});
           } finally {editingConfig=false;if (!shuttingDown) automation.start();}
         }
         if (req.method === 'POST' && url.pathname === '/api/config') {
           const input = await bodyJson(req);
           if (busy() || login.active() || shuttingDown) throw new Error('运行或登录期间不能修改配置');
+          if (req.headers['x-config-version'] && req.headers['x-config-version'] !== configVersion()) {
+            return send(res,409,{error:'配置已在其他页面更新。请先复制当前修改，刷新后再保存。'});
+          }
           editingConfig = true;
           try {
             const before = configWithoutCheckinRetry(readConfig());
             const config = await saveConfig(input);
             // Retry policy is loaded by each new check-in; listeners need no reload.
             if (!isDeepStrictEqual(before, configWithoutCheckinRetry(readConfig()))) await automation.restart();
-            return send(res, 200, { config, automation: automation.getState(), checkinScheduler: scheduler.getState() });
+            return send(res, 200, { config, configVersion:configVersion(), automation: automation.getState(), checkinScheduler: scheduler.getState() });
           } finally { editingConfig = false; if (!shuttingDown) automation.start(); }
         }
         if (req.method === 'POST' && url.pathname === '/api/run') {
@@ -927,6 +990,18 @@ async function boot() {
   database = await require('./database').createDatabase({dataDir:DATA_ROOT,parseConfig});
   const auth = await createUserAuth({dataDir:DATA_ROOT,store:database});
   const systemSettings = await createSystemSettings({dataDir:DATA_ROOT,store:database});
+  // Keep the encryption and two-factor keys out of spawned Telegram workers.
+  const backupKey = process.env.BACKUP_KEY;
+  delete process.env.BACKUP_KEY; delete process.env.ADMIN_TOTP_SECRET;
+  let maintenance;
+  function storageManager() {
+    if (!maintenance) {
+      maintenance = require('./maintenance').createMaintenance(DATA_ROOT,backupKey);
+      maintenance.start();
+    }
+    return maintenance;
+  }
+  if (fs.existsSync(path.join(DATA_ROOT,'.maintenance.json'))) storageManager();
   let changingNetwork = false, changingServices=false;
   const changingUsers=new Set();
   // PostgreSQL is the persistence service used to load the proxy itself. Only
@@ -979,7 +1054,7 @@ http.createServer(async (req, res) => {
     if (security.error) return send(res, 403, { error: security.error });
     const url = new URL(req.url, 'http://localhost');
     const user = auth.identity(req);
-    if (req.method === 'GET' && url.pathname === '/api/auth/status') return send(res,200,{authenticated:Boolean(user),configured:auth.configured,adminUsername:auth.adminUsername(),user});
+    if (req.method === 'GET' && url.pathname === '/api/auth/status') return send(res,200,{authenticated:Boolean(user),configured:auth.configured,adminMfa:auth.mfa,adminUsername:user?.role === 'admin' ? auth.adminUsername() : undefined,user});
     if (req.method === 'POST' && url.pathname === '/api/auth/login') {
       const result = await auth.login(req,await bodyJson(req),security.secure);
       if (result.cookie) res.setHeader('Set-Cookie',result.cookie);
@@ -1002,6 +1077,23 @@ http.createServer(async (req, res) => {
       res.writeHead(302,{Location:user.mustChangePassword ? '/password' : '/','Cache-Control':'no-store'}); return res.end();
     }
     if (url.pathname === '/password' && !user) { res.writeHead(302,{Location:'/login'}); return res.end(); }
+    if (url.pathname === '/api/auth/sessions' && ['GET','DELETE'].includes(req.method)) {
+      return send(res,200,auth.security(req,req.method==='DELETE'));
+    }
+    if (url.pathname === '/api/admin/storage') {
+      if (user.role !== 'admin') return send(res,403,{error:'仅管理员可维护存储'});
+      const manager = storageManager();
+      if (req.method === 'GET' && url.searchParams.has('download')) {
+        const name = url.searchParams.get('download');
+        const file = await manager.download(name);
+        res.writeHead(200,{'Content-Type':'application/octet-stream','Cache-Control':'no-store','Content-Disposition':`attachment; filename="${name}"`});
+        return fs.createReadStream(file).on('error',()=>res.destroy()).pipe(res);
+      }
+      if (req.method === 'GET') return send(res,200,await manager.execute('inspect'));
+      if (req.method !== 'POST') return send(res,405,{error:'不支持的请求'});
+      const input = await bodyJson(req);
+      return send(res,200,await manager.execute(input.action,input));
+    }
     if(url.pathname==='/api/admin/health') {
       if(user.role!=='admin')return send(res,403,{error:'仅管理员可查看系统健康状态'});
       if(req.method!=='GET')return send(res,405,{error:'仅支持查看'});
@@ -1030,12 +1122,19 @@ http.createServer(async (req, res) => {
     if (personalWorkspace && auth.identity(req)?.id!==user.id) return send(res,401,{error:'登录状态已失效'});
     const settingsScope=personalWorkspace?.ownSettings || systemSettings;
     const effectiveScope=personalWorkspace?.systemSettings || (user?.role==='admin' ? (await workspaceFor(user)).systemSettings : systemSettings);
-    const settingsResponse=()=>({settings:settingsScope.view(),effective:effectiveScope.view()});
+    function serviceVersion() {
+      const {proxies,default_proxy_id,telegram,ai}=settingsScope.read();
+      const data=url.pathname.endsWith('/proxies') ? [proxies,default_proxy_id] : [telegram,ai];
+      return versionToken([user.id, url.pathname], data);
+    }
+    const staleService=()=>req.headers['x-service-version'] && req.headers['x-service-version']!==serviceVersion();
+    const settingsResponse=()=>({settings:settingsScope.view(),effective:effectiveScope.view(),serviceVersion:serviceVersion()});
     if (url.pathname === '/api/admin/proxies' || url.pathname === '/api/proxies') {
       if (!personalRoute && user.role !== 'admin') return send(res,403,{error:'仅管理员可设置系统出口代理'});
-      if (req.method === 'GET') return send(res,200,{...settingsScope.proxyList(),effective:effectiveScope.view()});
+      if (req.method === 'GET') return send(res,200,{...settingsScope.proxyList(),effective:effectiveScope.view(),serviceVersion:serviceVersion()});
       if (req.method !== 'PUT') return send(res,405,{error:'不支持的请求'});
       const input=await bodyJson(req);
+      if (staleService()) return send(res,409,{error:'代理已在其他页面更新，请刷新后重试'});
       if (!Array.isArray(input.proxies)) throw Error('代理列表格式不正确');
       const result=await changeNetwork(async active=>{
         for (const old of settingsScope.read().proxies) {
@@ -1044,7 +1143,7 @@ http.createServer(async (req, res) => {
         }
         return await settingsScope.changeProxies(input);
       },personalWorkspace ? user : null);
-      return send(res,200,{...result,effective:effectiveScope.view()});
+      return send(res,200,{...result,effective:effectiveScope.view(),serviceVersion:serviceVersion()});
     }
     const serviceTest=url.pathname.match(/^\/api\/(?:admin\/)?(proxies|providers)\/([A-Za-z0-9-]+)\/test$/);
     if (serviceTest) {
@@ -1091,6 +1190,7 @@ http.createServer(async (req, res) => {
       if (req.method === 'PUT') {
         const input=await bodyJson(req);
         if (changingServices || changingNetwork || changingUsers.size) return send(res,409,{error:'正在更新全局设置，请稍后重试'});
+        if (staleService()) return send(res,409,{error:'服务配置已在其他页面更新，请刷新后重试'});
         if(personalWorkspace)changingUsers.add(user.id);else changingServices=true;
         let settings;
         try {
@@ -1104,9 +1204,10 @@ http.createServer(async (req, res) => {
           }
           settings = await settingsScope.update(input);
         } finally {if(personalWorkspace)changingUsers.delete(user.id);else changingServices=false;}
+        const savedVersion=serviceVersion();
         let deferred = 0;
         for (const pending of personalWorkspace ? [personalWorkspace] : workspaces.values()) if (!await (await pending).refreshSettings()) deferred++;
-        return send(res,200,{settings,effective:effectiveScope.view(),deferred});
+        return send(res,200,{settings,effective:effectiveScope.view(),deferred,serviceVersion:savedVersion});
       }
       return send(res,405,{error:'不支持的请求'});
     }
@@ -1117,7 +1218,7 @@ http.createServer(async (req, res) => {
         if (!match) return send(res,404,{error:'用户不存在'});
         const id = match[1];
         if (req.method === 'PATCH' && !match[2]) return send(res,200,{user:await auth.update(id,(await bodyJson(req)).username)});
-        if (req.method === 'POST' && match[2]) return send(res,200,{user:await auth.resetPassword(id)});
+        if (req.method === 'POST' && match[2]) return send(res,200,{user:await auth.resetPassword(id,await bodyJson(req))});
         if (req.method === 'DELETE' && !match[2]) {
           await auth.remove(id);
           const pending = workspaces.get(id);
@@ -1128,7 +1229,8 @@ http.createServer(async (req, res) => {
       }
       if (req.method === 'GET') return send(res,200,{users:auth.list()});
       if (req.method === 'POST') {
-        const created = await auth.add((await bodyJson(req)).username);
+        const input = await bodyJson(req);
+        const created = await auth.add(input.username,input);
         await workspaceFor(created);
         return send(res,201,{user:created});
       }
@@ -1142,7 +1244,7 @@ http.createServer(async (req, res) => {
     }
     if (req.method !== 'GET') return send(res, 405, { error: '不支持的请求' });
     const file = url.pathname === '/' ? 'index.html' : ['/login','/password'].includes(url.pathname) ? 'auth.html' : url.pathname.slice(1);
-    if (!['auth.html', 'auth.css', 'auth.js', 'index.html', 'app.js', 'features.js', 'rule-cards.js', 'rule-cards.css', 'sortable.js', 'sortable.css', 'login.js', 'styles.css', 'controls.css', 'automation.css', 'account-dashboard.css', 'run-log.js', 'checkin-results.js', 'run-log.css', 'ui-controls.js', 'users.js', 'audit.js', 'notifications.js', 'health.js', 'ui-controls.css', 'theme.css', 'favicon.svg'].includes(file)) return send(res, 404, { error: '页面不存在' });
+    if (!['auth.html', 'auth.css', 'auth.js', 'index.html', 'app.js', 'features.js', 'rule-cards.js', 'rule-cards.css', 'sortable.js', 'sortable.css', 'login.js', 'styles.css', 'controls.css', 'automation.css', 'account-dashboard.css', 'run-log.js', 'checkin-results.js', 'run-log.css', 'ui-controls.js', 'users.js', 'audit.js', 'notifications.js', 'health.js', 'ui-controls.css', 'theme.css', 'workspace.js', 'favicon.svg'].includes(file)) return send(res, 404, { error: '页面不存在' });
     if (file.endsWith('.html')) {
       const page = frontendDocument(file);
       res.writeHead(200, { 'Content-Type': types['.html'], 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'X-AutoCheckin-UI':page.version });
@@ -1152,13 +1254,14 @@ http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': types[path.extname(file)], 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
     fs.createReadStream(target).pipe(res);
   } catch (error) {
-    send(res, 400, { error: error.message || '操作失败' });
+    send(res, error.httpStatus || 400, { error: error.message || '操作失败' });
   }
  }).listen(PORT,HOST,()=>console.log(`AutoCheckin 管理页面：http://${PUBLIC_HOST}:${PORT}`));
   async function shutdown() {
     if (shuttingDown) return;
     shuttingDown = true;
     const deadline = setTimeout(()=>process.exit(1),10000); deadline.unref();
+    maintenance?.stop();
     outgoingNetwork.close();
     await Promise.all([...workspaces.values()].map(async pending=>(await pending).stop()));
     if (database) await database.close();

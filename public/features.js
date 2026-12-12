@@ -137,7 +137,7 @@ function renderCheckinCenter() {
   if (user) {
     $('#checkin-account-choice').value = String(checkinAccountIndex);
     $('#checkin-account-avatar').innerHTML = accountAvatar(user);
-    $('#checkin-account-summary').textContent = `${user.sessionReady ? '已登录 Telegram' : '尚未登录，请先到账号管理登录'} · ${user.bots.length} 个 Bot · ${(user.checkinSchedules || []).length} 个账号签到计划`;
+    $('#checkin-account-summary').textContent = `${({unverified:'Session 待验证',offline:'Telegram 连接离线',login_required:'尚未登录，请先到账号管理登录'})[user.sessionStatus] || (user.sessionReady ? '已登录 Telegram' : '尚未登录，请先到账号管理登录')} · ${user.bots.length} 个 Bot · ${(user.checkinSchedules || []).length} 个账号签到计划`;
     $('#checkin-account-status').dataset.checkinStatus = checkinAccountIndex;
     $('#checkin-config-editor').innerHTML = `<div class="account-card checkin-account-card" data-checkin-account="${checkinAccountIndex}"><section data-checkin-pane="bots">${renderCheckinRetry(user)}${renderAccountBots(user,checkinAccountIndex)}</section><section data-checkin-pane="checkins">${renderCheckinSchedules(user,checkinAccountIndex)}</section></div>`;
     showCheckinSection(checkinSection);

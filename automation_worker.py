@@ -273,6 +273,22 @@ async def forward_message(rule, client, target, message, source):
         emit_rule(rule, 'forward', f"{label}已转发 {source} 的新消息至 {rule['target']}")
 
 
+def prune_message_history(sent, retry_after, now):
+    # Retain today's deduplication keys and a full week for clock adjustments.
+    # Old versions used pipe-delimited keys; unknown formats are kept intact.
+    cutoff = (now.date() - dt.timedelta(days=7)).isoformat()
+    for key in list(sent):
+        try:
+            date = (json.loads(key)[2] if key.startswith('[') else key.rsplit('|', 1)[1])[:10]
+            if dt.date.fromisoformat(date).isoformat() < cutoff:
+                del sent[key]
+        except (ValueError, KeyError, TypeError, IndexError):
+            continue
+    for key, until in list(retry_after.items()):
+        if until <= time.monotonic():
+            del retry_after[key]
+
+
 def occurrence(rule, now, plan=None):
     """Daily minute legacy: 60s; seconds/random: 10s; once: 300s."""
     value = plan["time"] if rule.get("timeMode") == "random" and plan else rule.get("time")
@@ -316,6 +332,7 @@ async def main():
     last_health = None
     in_flight = set()
     retry_after = {}
+    pruned_date = None
     checkins = None
 
     def account_error(session, message):
@@ -530,6 +547,9 @@ async def main():
             now = dt.datetime.now(CHINA_TIME)
             # Commit plans before exposing or dispatching; failed writes dispatch nothing.
             try:
+                if pruned_date != now.date():
+                    prune_message_history(sent, retry_after, now)
+                    pruned_date = now.date()
                 plan_schedules(schedules, now, planned, claimed)
                 active_keys = {json.dumps([r["account"], r["id"], now.date().isoformat() if r["repeat"] == "daily" else r["time"]], separators=(",", ":")) for r in rules.get("schedules", [])}
                 claimed = {key: value for key, value in claimed.items() if key in active_keys}

@@ -1,11 +1,20 @@
+x-logging: &bounded-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   autocheckin:
     build: .
     image: autocheckin:local
     init: true
+    logging: *bounded-logging
     restart: unless-stopped
     environment:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD}
+      BACKUP_KEY: ${BACKUP_KEY:-}
+      ADMIN_TOTP_SECRET: ${ADMIN_TOTP_SECRET:-}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       TRUST_PROXY: ${TRUST_PROXY:-false}
       AUTOCHECKIN_DATA_DIR: /data
@@ -30,6 +39,7 @@ services:
     stop_grace_period: 15s
   postgres:
     image: postgres:17-alpine
+    logging: *bounded-logging
     restart: unless-stopped
     environment:
       POSTGRES_DB: autocheckin

@@ -83,7 +83,10 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(code,0); self.assertEqual([e['type'] for e in events],['QR','success'])
         self.assertTrue(base64.b64decode(events[0]['png']).startswith(b'\x89PNG\r\n\x1a\n'))
     async def test_existing_authorization(self):
+        marker = Path(self.tmp.name, 'offline.session-pending')
+        marker.touch()
         client=Client(authorized=True); code,events=await self.run_login(client)
+        self.assertFalse(marker.exists())
         self.assertEqual(client.qrs,0); self.assertEqual(events,[{'type':'success'}])
     async def test_profile_only_never_starts_authorization(self):
         client = Client()
@@ -114,6 +117,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(events[2]['invalid'])
     async def test_timeout(self):
         client=Client(timeout=True); code,events=await self.run_login(client)
+        self.assertTrue(Path(self.tmp.name, 'offline.session-pending').exists())
         self.assertEqual(code,2); self.assertEqual(client.qrs,6); self.assertEqual(events[-1]['type'],'error')
     async def test_cancel_connect(self):
         client=Client(connecting=True)

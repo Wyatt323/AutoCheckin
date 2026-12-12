@@ -157,6 +157,31 @@ const { createRunHistory } = require('../run_history');
     }
     assert.ok(fs.existsSync(path.join(root,'.web-users.json')),'source registry retained');
     assert.ok(!fs.existsSync(path.join(root,'.user-workspaces',tenants[0].user.id,'config.json')),'PostgreSQL tenant config is persisted in database');
+    await stopServer();
+    // The test fixture above is a text placeholder, not a SQLite Session.
+    fs.unlinkSync(path.join(root,'offline.session'));
+    const {createMaintenance}=require('../maintenance');
+    const previousUrl=process.env.DATABASE_URL;
+    const restoredDb=name+'_restore';
+    await admin.query(`CREATE DATABASE ${restoredDb}`);
+    try {
+      process.env.DATABASE_URL=url.href;
+      const manager=createMaintenance(root,randomUUID());
+      const data=await manager.execute('backup');
+      assert.ok(data.usage.postgres>0);
+      const archive=await manager.download(data.files[0].name);
+      await assert.rejects(manager.restore(archive,path.join(root,'reject-existing-db')));
+      const dest=new URL(url);dest.pathname='/'+restoredDb;process.env.DATABASE_URL=dest.href;
+      await manager.restore(archive,path.join(root,'restored'));
+      const restored=new Pool({connectionString:dest.href});
+      try {
+        const values=await restored.query('SELECT key,value FROM autocheckin_documents WHERE key=$1',[`tenant:${tenants[0].user.id}:config`]);
+        assert.equal(values.rows[0].value.telegram.users[0].name,tenants[0].username);
+      } finally {await restored.end();}
+    } finally {
+      if(previousUrl===undefined)delete process.env.DATABASE_URL;else process.env.DATABASE_URL=previousUrl;
+      await admin.query(`DROP DATABASE ${restoredDb} WITH (FORCE)`);
+    }
     console.log('PostgreSQL integration PASS: atomic migration, source retention, restart, Node/Python state, durable schedules/history, web save/read/reset');
   } finally {
     await stopServer(); if(store) await store.close();

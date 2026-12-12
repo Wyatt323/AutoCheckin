@@ -58,7 +58,7 @@ function renderLogin(state) {
   const focusInput={phone_required:'#login-phone',code_required:'#login-code',password_required:'#login-password'}[state.state];
   if (focusInput && (previous?.state !== state.state || previous?.id !== state.id)) $(focusInput).focus();
   $('#login-cancel').textContent = state.active ? '取消登录' : '关闭';
-  if (state.state === 'success' && !state.active && refreshedLoginId !== state.id && refreshingLoginId !== state.id && config) {
+  if ((state.state === 'success' || state.state === 'error') && !state.active && refreshedLoginId !== state.id && refreshingLoginId !== state.id && config) {
     const completedId = state.id;
     refreshingLoginId = completedId;
     api('/api/state').then(data => {
@@ -67,11 +67,12 @@ function renderLogin(state) {
       config.users.forEach(user => {
         const saved = data.config.users.find(saved => saved.session === user.session);
         user.sessionReady = saved?.sessionReady || false;
+        user.sessionStatus = saved?.sessionStatus;
         user.profile = saved?.profile || null;
       });
       renderConfig();
+      refreshedLoginId = completedId;
       if (loginState?.id === completedId && loginState.state === 'success' && !loginState.active) {
-        refreshedLoginId = completedId;
         dismissedLoginId = completedId;
         clearLoginInputs();
         $('#login-qr').removeAttribute('src');
@@ -104,9 +105,19 @@ function queueAccountProfiles() {
   const user = config?.users.find(user => user.sourceIndex >= 0 && user.sessionReady && !user.profile && !attemptedProfiles.has(user.session));
   if (user) syncAccountProfile(user);
 }
+let pollingLogin = false, lastLoginPoll = 0;
 async function pollLogin() {
-  try { renderLogin((await api('/api/login/status')).login); queueAccountProfiles(); }
+  if (document.hidden || pollingLogin) return;
+  if (!loginState?.active && !loginDialog.open && Date.now()-lastLoginPoll < 15000) { queueAccountProfiles(); return; }
+  const previous = loginState;
+  pollingLogin = true;
+  try {
+    const {login} = await api('/api/login/status');
+    if (loginState === previous && !loginSubmitting) { renderLogin(login); lastLoginPoll = Date.now(); }
+    queueAccountProfiles();
+  }
   catch (error) { if (loginDialog.open) $('#login-status').textContent = `状态读取失败：${error.message}`; }
+  finally { pollingLogin = false; }
 }
 document.addEventListener('click', async event => {
   const profileButton = event.target.closest('[data-profile-account]');

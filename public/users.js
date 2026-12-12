@@ -14,7 +14,7 @@ async function loadWebUsers() {
   try {
     const data = await api('/api/users');
     document.querySelector('#admin-username').value = webUser.username;
-    document.querySelector('#web-users-list').innerHTML = data.users.length ? data.users.map(user=>`<tr data-web-user-id="${escapeHtml(user.id)}" data-web-username="${escapeHtml(user.username)}"><td data-label="用户名"><strong>${escapeHtml(user.username)}</strong></td><td data-label="密码状态"><span class="status-badge ${user.mustChangePassword ? 'status-warning' : 'status-success'}">${user.mustChangePassword ? '待修改密码' : '已启用'}</span></td><td data-label="创建时间" class="record-time">${escapeHtml(formatDate(user.createdAt))}</td><td class="record-actions-cell"><div class="web-user-actions"><button class="outline-btn" type="button" data-web-user-action="edit">修改</button><button class="outline-btn" type="button" data-web-user-action="reset">重置密码</button><button class="delete-btn" type="button" data-web-user-action="delete">删除</button></div></td></tr>`).join('') : '<tr class="table-empty-row"><td colspan="4">还没有普通用户，点击上方添加。</td></tr>';
+    document.querySelector('#web-users-list').innerHTML = data.users.length ? data.users.map(user=>`<tr data-web-user-id="${escapeHtml(user.id)}" data-web-username="${escapeHtml(user.username)}"><td data-label="用户名"><strong>${escapeHtml(user.username)}</strong></td><td data-label="密码状态"><span class="status-badge ${user.mustChangePassword ? 'status-warning' : 'status-success'}">${user.temporaryUntil<=Date.now() ? '初始密码已过期' : user.mustChangePassword ? '待修改密码' : '已启用'}</span></td><td data-label="创建时间" class="record-time">${escapeHtml(formatDate(user.createdAt))}</td><td class="record-actions-cell"><div class="web-user-actions"><button class="outline-btn" type="button" data-web-user-action="edit">修改</button><button class="outline-btn" type="button" data-web-user-action="reset">重置密码</button><button class="delete-btn" type="button" data-web-user-action="delete">删除</button></div></td></tr>`).join('') : '<tr class="table-empty-row"><td colspan="4">还没有普通用户，点击上方添加。</td></tr>';
   } catch (error) { toast(error.message,true); }
 }
 document.querySelector('#nav-users').addEventListener('click',loadWebUsers);
@@ -24,10 +24,11 @@ document.querySelector('#web-user-create').addEventListener('submit',async event
   button.disabled = true;
   try {
     const username = document.querySelector('#web-new-username').value.trim();
-    await api('/api/users',{method:'POST',body:JSON.stringify({username})});
+    const initialPassword=$('#web-initial-password').value;
+    await api('/api/users',{method:'POST',body:JSON.stringify({username,initialPassword})});
     event.target.reset();
     await loadWebUsers();
-    toast(`已创建 ${username}，初始密码 a123456；首次登录必须修改密码`);
+    toast(`已创建 ${username}，${initialPassword ? '使用指定初始密码' : '初始密码 a123456'}；首次登录必须修改密码`);
   } catch (error) { toast(error.message,true); }
   finally { button.disabled = false; }
 });
@@ -60,7 +61,7 @@ document.querySelector('#web-users-list').addEventListener('click',async event=>
   }
   button.disabled = true;
   try {
-    const accepted = await UIControls.confirm(action === 'reset' ? {title:'重置用户密码',message:`将 ${username} 的密码重置为 a123456，现有登录会话将失效，下次登录必须修改密码。`,confirmText:'重置密码'} : {title:'删除用户',message:`删除 ${username} 后，该用户无法登录，后台任务也将停止。数据保留用于备份；再次添加同名用户会创建全新的工作空间。`,confirmText:'删除用户'});
+    const accepted = await UIControls.confirm(action === 'reset' ? {title:'重置用户密码',message:`将 ${username} 的密码重置为 a123456，24 小时内有效。现有登录会话将失效，下次登录必须修改密码。`,confirmText:'重置密码'} : {title:'删除用户',message:`删除 ${username} 后，该用户无法登录，后台任务也将停止。数据保留用于备份；再次添加同名用户会创建全新的工作空间。`,confirmText:'删除用户'});
     if (!accepted) return;
     await api(`/api/users/${encodeURIComponent(id)}${action === 'reset' ? '/reset-password' : ''}`,{method:action === 'reset' ? 'POST' : 'DELETE',body:'{}'});
     await loadWebUsers(); toast(action === 'reset' ? '密码已重置为 a123456，下次登录必须修改密码' : '用户已删除，后台任务已停止');
@@ -74,7 +75,8 @@ api('/api/auth/status').then(data=>{
 let systemSettings = {telegram:{},providers:[],model:''};
 let proxySettings = {proxies:[],defaultProxyId:''};
 let editingProxyId=null, editingProviderId=null, globalSaving=false;
-let serviceSettingsView=null, serviceLoadVersion=0;
+let serviceSettingsView=null, serviceLoadVersion=0, settingsVersion;
+const versionHeader=version=>version ? {'X-Service-Version':version} : {};
 const serviceTests=new Map();
 const isProjectSettings=()=>currentView==='admin-global-settings';
 const settingsApi=()=>isProjectSettings() ? '/api/admin' : '/api';
@@ -155,7 +157,7 @@ async function loadSystemSettings() {
   const [data,network]=await Promise.all([api(base+'/settings'),api(base+'/proxies')]);
   if(currentView!==view || serviceLoadVersion!==version)return;
   serviceSettingsView=view;
-  systemSettings=data.settings;proxySettings=network;renderSystemSettings();renderProxySettings();
+  settingsVersion=data.serviceVersion;systemSettings=data.settings;proxySettings=network;renderSystemSettings();renderProxySettings();
   applySettingsSummary(data.effective || data.settings);
 }
 document.querySelector('#global-settings-refresh').addEventListener('click',()=>loadSystemSettings().catch(error=>toast(error.message,true)));
@@ -166,7 +168,7 @@ async function loadAISettings() {
   const data=await api('/api/settings');
   if(currentView!=='ai' || serviceLoadVersion!==version)return;
   serviceSettingsView='ai';
-  systemSettings=data.settings;renderSystemSettings();
+  settingsVersion=data.serviceVersion;systemSettings=data.settings;renderSystemSettings();
   applySettingsSummary(data.effective);
 }
 document.querySelector('#ai-settings-refresh').addEventListener('click',()=>loadAISettings().catch(error=>toast(error.message,true)));
@@ -203,7 +205,7 @@ document.querySelector('#ai-add-provider').addEventListener('click',()=>openProv
 document.addEventListener('click',event=>{const close=event.target.closest('[data-service-close]');if(close && !globalSaving)document.getElementById(close.dataset.serviceClose).close();});
 async function saveProxyList(proxies,defaultProxyId) {
   if(serviceSettingsView!==currentView)throw Error('设置正在加载，请稍后再试');
-  const data=await api(settingsApi()+'/proxies',{method:'PUT',body:JSON.stringify({proxies,defaultProxyId})});
+  const data=await api(settingsApi()+'/proxies',{method:'PUT',headers:versionHeader(proxySettings.serviceVersion),body:JSON.stringify({proxies,defaultProxyId})});
   proxySettings=data;renderProxySettings();
   applySettingsSummary(data.effective);
 }
@@ -231,8 +233,8 @@ async function saveSystemServices(providers=systemSettings.providers, clearTeleg
   const input={};
   if(section!=='ai')input.telegram={apiId:clearTelegram ? '' : document.querySelector('#system-api-id').value.trim(),apiHash:clearTelegram ? '' : document.querySelector('#system-api-hash').value.trim(),clear:clearTelegram};
   if(section!=='telegram')Object.assign(input,{model:document.querySelector(currentView==='ai' ? '#ai-model' : '#system-model').value.trim(),providers});
-  const data=await api(settingsApi()+'/settings',{method:'PUT',body:JSON.stringify(input)});
-  systemSettings=data.settings;renderSystemSettings();
+  const data=await api(settingsApi()+'/settings',{method:'PUT',headers:versionHeader(settingsVersion),body:JSON.stringify(input)});
+  settingsVersion=data.serviceVersion;systemSettings=data.settings;renderSystemSettings();
   applySettingsSummary(data.effective || data.settings);
   return data;
 }
@@ -294,4 +296,28 @@ for(const [selector,kind] of [['#settings-reset-telegram','telegram'],['#setting
     catch(error){toast(error.message,true);}
     finally{globalSaving=false;event.target.disabled=false;}
   });
+}
+
+for(const [id,kind] of [['proxy-add','proxies'],['ai-add-provider','providers'],['system-add-provider','providers']]) {
+  const button=document.createElement('button');button.type='button';button.className='text-link';button.textContent='全部测试';
+  document.getElementById(id).before(button);
+  button.onclick=async()=>{
+    if(globalSaving || serviceSettingsView!==currentView)return;
+    const view=currentView,base=settingsApi(),entries=kind==='proxies' ? proxySettings.proxies : systemSettings.providers;
+    if(!entries.length){toast('暂无可测试的服务');return;}
+    button.disabled=true;
+    try {
+      for(const entry of entries) {
+        if(view!==currentView || globalSaving)break;
+        const key=kind+':'+entry.id;
+        if(serviceTests.get(key)?.testing)continue;
+        serviceTests.set(key,{testing:true});renderProxySettings();renderSystemProviders();
+        let result;
+        try {result=await api(`${base}/${kind}/${encodeURIComponent(entry.id)}/test`,{method:'POST',body:'{}'});}
+        catch(error){result={ok:false,message:error.message};}
+        if(view!==currentView)break;
+        serviceTests.set(key,result);renderProxySettings();renderSystemProviders();
+      }
+    } finally {button.disabled=false;}
+  };
 }

@@ -18,6 +18,7 @@ const path = require('node:path');
       bots:[{name:`@${session}_bot`,mode:'command',command:'/sign',note:`${session} original`,schedule:{enabled:true,time:'11:22:37'}}],
       checkinSchedules:[{id:`daily_${session}`,enabled:true,repeat:index ? 'once' : 'daily',time:index ? '2029-01-02T09:30:00' : '09:30:15'}]
     })),automations:{schedules:[],forwards:[],forwardPins:[{id:'forward_1',enabled:false,name:'Saved forward',account:'second',sources:['@source'],target:'@target',keywords:[],pinAfterForward:false}]},plugins:{zeroSpeakers:[]}};
+    const originalSecond = structuredClone(stored.users[1]);
     const status = {python:'offline',run:{state:'idle',lines:[]},automation:{status:'idle',lines:[]},checkinScheduler:{events:[],planned:[]}};
     const records = [];
     await page.route('**/*',async route => {
@@ -95,7 +96,7 @@ const path = require('node:path');
     assert.equal(stored.users[0].bots[0].note,'first edited');
     assert.equal(stored.users[0].bots[0].schedule.time,'12:34:56');
     assert.equal(stored.users[0].checkinSchedules[0].rangeStart,'10:11:12');
-    assert.equal(stored.users[1].checkinSchedules[0].time,'2029-01-02T09:30','editing first account cannot modify second');
+    assert.deepEqual(stored.users[1],originalSecond,'saving the first account preserves every field of the second, including zero seconds');
     assert.equal(stored.users[1].dialogFolder,'saved-folder');
     assert.equal(stored.users[1].discoveredBots[0].command,'/checkin');
     assert.equal(stored.automations.forwardPins[0].name,'Saved forward');

@@ -20,6 +20,7 @@ class Client:
         self._mb_entity_cache = SimpleNamespace(get=lambda _: None)
         self.handlers, self.reads, self.errors = [], [], []
         self.gate = None
+        self.receipt = asyncio.Event()
 
     def add_event_handler(self, handler, builder):
         self.handlers.append((handler, builder))
@@ -29,6 +30,7 @@ class Client:
 
     async def send_read_acknowledge(self, target, *, max_id):
         self.reads.append((target, max_id))
+        self.receipt.set()
         if self.errors:
             raise self.errors.pop(0)
         if self.gate:
@@ -74,10 +76,12 @@ class ScheduledReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.reads, [])
         await self.client.dispatch(11)
         await self.client.dispatch(12)
-        await asyncio.sleep(.03)
+        await asyncio.wait_for(self.client.receipt.wait(), 1)
         self.assertEqual(self.client.reads, [(self.target, 12)])
+        self.client.receipt.clear()
         await self.client.dispatch(13)
-        await asyncio.sleep(.03)
+        await asyncio.wait_for(self.client.receipt.wait(), 1)
+        await asyncio.sleep(0)
         self.assertEqual(self.client.reads, [(self.target, 12), (self.target, 13)])
         self.assertEqual(self.logs[-1][0][0]['account'], 'first')
 

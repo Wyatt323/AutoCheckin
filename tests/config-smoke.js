@@ -48,6 +48,17 @@ async function main() {
     accountOnly.model = '';
     const partial = await fetch(`${base}/api/config`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(accountOnly) });
     assert.equal(partial.status, 200, 'accounts can be saved before AI setup');
+    const stale = await fetch(`${base}/api/config`, {method:'POST',headers:{'X-Config-Version':state.configVersion},body:JSON.stringify(state.config)});
+    assert.equal(stale.status,409,'stale tab cannot overwrite another save');
+    const staleRule = await fetch(`${base}/api/rules`, {method:'PATCH',headers:{'X-Config-Version':state.configVersion},body:'{}'});
+    assert.equal(staleRule.status,409,'stale rule update rejected before validation');
+    assert.equal((await (await fetch(`${base}/api/state`)).json()).config.providers.length,0);
+    // Force a boundary inside a CJK character instead of relying on network buffering.
+    const split=Buffer.from(JSON.stringify({...accountOnly,users:[{...accountOnly.users[0],name:'测试账号'}]}));
+    const boundary=split.indexOf(Buffer.from('测'))+1;
+    async function* chunks(){yield split.subarray(0,boundary);await new Promise(r=>setTimeout(r,50));yield split.subarray(boundary);}
+    const splitSave=await fetch(`${base}/api/config`,{method:'POST',duplex:'half',body:chunks()});
+    assert.equal((await splitSave.json()).config.users[0].name,'测试账号');
     const aiOnly = structuredClone(state.config);
     aiOnly.users = [];
     aiOnly.providers[0].apiKey = 'secret-key';

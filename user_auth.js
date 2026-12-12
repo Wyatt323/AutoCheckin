@@ -16,7 +16,7 @@ async function matches(password, record) {
   const expected = Buffer.from(record.hash, 'hex');
   return expected.length === hash.length && crypto.timingSafeEqual(hash, expected);
 }
-const publicUser = user => ({id:user.id, username:user.username, role:'user', mustChangePassword:user.mustChangePassword, createdAt:user.createdAt});
+const publicUser = user => ({id:user.id, username:user.username, role:'user', mustChangePassword:user.mustChangePassword, temporaryUntil:user.temporaryUntil, createdAt:user.createdAt});
 
 async function createUserAuth({dataDir, store = null, password = process.env.ADMIN_PASSWORD, adminUsername = process.env.ADMIN_USERNAME || 'admin', now = Date.now} = {}) {
   const admin = createAdminAuth({password, now});
@@ -28,6 +28,25 @@ async function createUserAuth({dataDir, store = null, password = process.env.ADM
   if (!Array.isArray(users)) throw new Error('网页用户数据格式错误');
   if (users.some(user=>!user || !/^[a-f0-9-]{36}$/.test(user.id) || typeof user.username !== 'string' || (!user.deletedAt && user.username.toLowerCase() === administrator.username.toLowerCase()))) throw new Error('网页用户标识无效或管理员用户名冲突');
   const sessions = new Map(), failures = new Map();
+  const historyFile = path.join(dataDir,'.login-history.json');
+  let history = (store ? store.read('login-history') : fs.existsSync(historyFile) ? JSON.parse(fs.readFileSync(historyFile,'utf8')) : null) || {};
+  let auditQueue = Promise.resolve();
+  function recordLogin(req,id,success) {
+    const entry = {at:now(),peer:req.socket.remoteAddress,device:String(req.headers['user-agent'] || '').slice(0,160),success};
+    auditQueue = auditQueue.then(async()=>{
+      const next = {...history,[id]:[entry,...(history[id] || [])].slice(0,20)};
+      for (const key of Object.keys(next)) if (key!=='admin' && !users.some(u=>u.id===key && !u.deletedAt)) delete next[key];
+      if (store) await store.write('login-history',next);
+      else {fs.writeFileSync(historyFile+'.tmp',JSON.stringify(next),{mode:0o600});fs.renameSync(historyFile+'.tmp',historyFile);}
+      history = next;
+    }).catch(()=>console.error('网页登录记录保存失败'));
+    return auditQueue;
+  }
+  async function initialPassword(input={}) {
+    const value = input.initialPassword || DEFAULT_PASSWORD;
+    if (typeof value !== 'string' || value!==DEFAULT_PASSWORD && (value.length<8 || value.length>128)) throw Error('初始密码须为 8–128 位');
+    return {...await passwordHash(value),temporaryUntil:now()+86400000};
+  }
   let queue = Promise.resolve();
   function mutate(operation) {
     const result = queue.then(async () => {
@@ -73,11 +92,25 @@ async function createUserAuth({dataDir, store = null, password = process.env.ADM
       return result;
     },
     identity,
+    mfa:admin.mfa,
+    security(req,revoke=false) {
+      const user = identity(req);
+      if (!user) throw Error('请重新登录');
+      const active = [];
+      if (user.id==='admin') active.push(...admin.sessionInfo(req,revoke));
+      else for(const [key,item] of sessions) {
+        if (item.id!==user.id || item.version!==users.find(u=>u.id===user.id)?.version) continue;
+        if (revoke && key!==token(req)) sessions.delete(key);
+        else active.push({current:key===token(req),expires:item.expires});
+      }
+      return {sessions:active,history:history[user.id] || [],mfa:user.id==='admin' ? admin.mfa : undefined};
+    },
     list:()=>users.filter(user=>!user.deletedAt).map(publicUser),
     async login(req,input,secure) {
       const username = typeof input.username === 'string' ? input.username.trim() : administrator.username;
       if (username.toLowerCase() === administrator.username.toLowerCase()) {
         const result = admin.login(req,input,secure);
+        if ([200,401].includes(result.status)) await recordLogin(req,'admin',result.status===200);
         sessions.delete(token(req));
         return {...result,user:result.status === 200 ? administrator : undefined};
       }
@@ -87,7 +120,8 @@ async function createUserAuth({dataDir, store = null, password = process.env.ADM
       const user = users.find(user=>!user.deletedAt && user.username.toLowerCase() === username.toLowerCase());
       // Perform the same expensive check for unknown usernames.
       const valid = await matches(input.password, user || {salt:'unknown-user',hash:'00'.repeat(64)});
-      if (!user || !valid) {
+      if (!user || !valid || user.temporaryUntil && user.temporaryUntil<=now() || !users.some(u=>u.id===user.id && u.version===user.version && !u.deletedAt)) {
+        if (user) await recordLogin(req,user.id,false);
         const entry = failures.get(ip) || {count:0,until:now()+900000}; entry.count++; failures.set(ip,entry);
         return {status:401,error:'用户名或密码不正确，请重试。'};
       }
@@ -96,15 +130,16 @@ async function createUserAuth({dataDir, store = null, password = process.env.ADM
       if (sessions.size >= 256) sessions.delete(sessions.keys().next().value);
       const value = crypto.randomBytes(32).toString('base64url');
       sessions.set(value,{id:user.id,version:user.version,expires:now()+43200000});
+      await recordLogin(req,user.id,true);
       return {status:200,cookie:cookie(value,secure,43200),user:publicUser(user)};
     },
     logout(req,secure) { sessions.delete(token(req)); admin.logout(req,secure); return cookie('',secure,0); },
-    async add(username) {
+    async add(username,input) {
       if (typeof username !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_.-]{2,31}$/.test(username)) throw new Error('用户名须为 3–32 位字母、数字、下划线、点或短横线');
       return mutate(async next => {
         if (username.toLowerCase() === administrator.username.toLowerCase() || next.some(user=>!user.deletedAt && user.username.toLowerCase() === username.toLowerCase())) throw new Error('用户名已存在');
         if (next.filter(user=>!user.deletedAt).length >= 100) throw new Error('网页用户数量已达上限');
-        const user = {id:crypto.randomUUID(),username,...await passwordHash(DEFAULT_PASSWORD),mustChangePassword:true,version:1,createdAt:new Date(now()).toISOString()};
+        const user = {id:crypto.randomUUID(),username,...await initialPassword(input),mustChangePassword:true,version:1,createdAt:new Date(now()).toISOString()};
         next.push(user); return publicUser(user);
       });
     },
@@ -118,11 +153,11 @@ async function createUserAuth({dataDir, store = null, password = process.env.ADM
         return publicUser(user);
       });
     },
-    async resetPassword(id) {
+    async resetPassword(id,input) {
       return mutate(async next=>{
         const user = next.find(user=>!user.deletedAt && user.id === id);
         if (!user) throw new Error('用户不存在');
-        Object.assign(user,await passwordHash(DEFAULT_PASSWORD),{mustChangePassword:true,version:user.version+1});
+        Object.assign(user,await initialPassword(input),{mustChangePassword:true,version:user.version+1});
         return publicUser(user);
       });
     },
@@ -144,6 +179,7 @@ async function createUserAuth({dataDir, store = null, password = process.env.ADM
         const user = next.find(user=>user.id === current.id);
         if (!await matches(input.currentPassword,user)) throw new Error('原密码不正确');
         if (await matches(password,user)) throw new Error('新密码不能与原密码相同');
+        delete user.temporaryUntil;
         Object.assign(user,await passwordHash(password),{mustChangePassword:false,version:user.version+1});
         return publicUser(user);
       });

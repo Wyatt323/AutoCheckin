@@ -184,7 +184,9 @@ async function createHealthMonitor({dataDir,store=null,readAccounts,readProxies,
     try{await save();}catch(error){data.settings=old;throw error;}
     return view();
   }
-  return {view,update,observe,tick,retryLimit:()=>data.settings.maxRestarts,
+  return {view,update,observe,tick,
+    lastObservation:session=>observations.get(session),
+    retryLimit:()=>data.settings.maxRestarts,
     start(){if(!timer){timer=setInterval(()=>void tick().catch(()=>console.error('健康监控检查或状态保存失败')),tickMs);timer.unref();}},
     async stop(){closed=true;clearInterval(timer);while(checking || evaluating)await new Promise(resolve=>setTimeout(resolve,20));await queue;}};
 }

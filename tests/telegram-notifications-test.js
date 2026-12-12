@@ -48,6 +48,8 @@ const wait=async fn=>{for(let i=0;i<200;i++){if(fn())return;await new Promise(re
     clock+=5000;mode='ok';await notifier.pump();assert.equal(notifier.view().deliveries.find(job=>job.id==='retry').state,'sent');
     mode='403';await notifier.notifyRun({...run,id:'denied'});await wait(()=>notifier.view().deliveries.find(job=>job.id==='denied')?.state==='failed');
     assert.ok(!JSON.stringify(notifier.view()).includes(token),'Telegram descriptions never expose token');
+    mode='ok';await notifier.retry('denied');await wait(()=>notifier.view().deliveries.find(job=>job.id==='denied')?.state==='sent');
+    await assert.rejects(notifier.retry('denied'));
     mode='network';await notifier.notifyRun({...run,id:'network'});await wait(()=>notifier.view().deliveries.find(job=>job.id==='network')?.error);
     for(let i=0;i<2;i++){clock+=10000;await notifier.pump();}
     assert.equal(notifier.view().deliveries.find(job=>job.id==='network').attempts,3);

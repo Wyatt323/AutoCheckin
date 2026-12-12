@@ -202,7 +202,7 @@ for line in sys.stdin:
       const page=await browser.newPage();const errors=[];page.on('pageerror',error=>errors.push(error.message));
       await page.route('**/*',route=>route.request().url().startsWith(base)?route.continue():route.abort());
       await page.goto(base+'/login'); await page.fill('#auth-username','admin');await page.fill('#admin-password','admin-secret');await page.click('#auth-submit');await page.waitForURL(base+'/');
-      await page.locator('#nav-users').click();await page.fill('#web-new-username','charlie');await page.locator('#web-user-create button').click();
+      await page.locator('#nav-users').click();await page.fill('#web-new-username','charlie');await page.locator('#web-user-create button[type="submit"]').click();
       await page.locator('#web-users-list').filter({hasText:'charlie'}).waitFor();
       await page.locator('#nav-admin-global-settings').click();
       // Navigation starts an async load; do not let its response overwrite the edit below.
@@ -359,7 +359,8 @@ for line in sys.stdin:
     const finalState=(await state(bob)).config;
     assert.equal(finalState.telegram.useSystem,true);assert.equal(finalState.useSystemAI,true);
     assert.equal(finalState.system.providers[0].name,'System AI');
-    assert.equal((await(await request('/api/auth/status')).json()).adminUsername,'owner','administrator username persists through restart');
+    assert.equal((await(await request('/api/auth/status')).json()).adminUsername,undefined,'anonymous status hides admin name');
+    assert.equal((await(await request('/api/auth/status',await login('owner','admin-secret'))).json()).adminUsername,'owner','administrator username persists through restart');
     console.log('Multi-user PASS: admin-only creation, salted durable passwords, mandatory change, API gates, duplicate names, independent sessions/config/logs/workers, cross-user stop rejection, restart persistence and browser flow');
   } finally {await browser?.close();await stop();fs.rmSync(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});}
 })().catch(error=>{console.error(error);process.exitCode=1;});
