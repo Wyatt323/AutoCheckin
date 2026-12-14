@@ -1264,6 +1264,7 @@ http.createServer(async (req, res) => {
     maintenance?.stop();
     outgoingNetwork.close();
     await Promise.all([...workspaces.values()].map(async pending=>(await pending).stop()));
+    await auth.flushLoginHistory();
     if (database) await database.close();
     process.exit(0);
   }

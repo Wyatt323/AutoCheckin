@@ -91,7 +91,42 @@ async function verifyAuth(root) {
   const req=r=>({...request,headers:{cookie:r.cookie.split(';')[0]}});
   assert.equal(auth.security(req(r2)).sessions.length,2);
   assert.equal(auth.security(req(r2),true).sessions.length,1);assert.equal(auth.identity(req(r1)),null);
-  now+=86400001;assert.equal((await login()).status,401);
+  now+=86400001;
+  const expired=await login();
+  assert.equal(expired.status,401);assert.match(expired.error,/已过期/);assert.equal(expired.cookie,undefined);
+  const invalid=await auth.login(request,{username:user.username,password:'wrong'},false);
+  assert.equal(invalid.status,401);assert.doesNotMatch(invalid.error,/已过期/);
+  await auth.resetPassword(user.id);
+  const renewed=await auth.login(request,{username:user.username,password:'a123456'},false);
+  await auth.changePassword(req(renewed),{currentPassword:'a123456',newPassword:'permanent-test'});
+  await auth.flushLoginHistory();
+  now+=86400001;
+  const restarted=await createUserAuth({dataDir:root,password:'test',now:()=>now});
+  const normal=await restarted.login(request,{username:user.username,password:'permanent-test'},false);
+  assert.equal(normal.status,200);assert.equal(normal.user.mustChangePassword,false);
+  await restarted.flushLoginHistory();
+  // A slow audit write must not hold up either login path or reorder the history.
+  let release,timer;
+  const pending=new Promise(resolve=>{release=resolve;});
+  const docs=new Map();
+  const store={read:key=>docs.get(key),write:async(key,value)=>{
+    if(key==='login-history')await pending;
+    docs.set(key,structuredClone(value));
+  }};
+  const slow=await createUserAuth({dataDir:root,store,password:'test',now:()=>now});
+  const member=await slow.add('member');
+  try {
+    const deadline=new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('login blocked by history')),3000);});
+    const signIn=(username,password)=>Promise.race([slow.login(request,{username,password},false),deadline]);
+    assert.equal((await signIn('admin','test')).status,200);
+    assert.equal((await signIn('member','wrong')).status,401);
+    const ok=await signIn('member','a123456');
+    assert.equal(ok.status,200);
+    assert.deepEqual(slow.security(req(ok)).history.map(e=>e.success),[true,false]);
+    assert.equal(docs.has('login-history'),false);
+  } finally {clearTimeout(timer);release();await slow.flushLoginHistory();}
+  assert.deepEqual(docs.get('login-history')[member.id].map(e=>e.success),[true,false]);
+  assert.equal(docs.get('login-history').admin.length,1);
 }
 (async()=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'ac-operations-'));

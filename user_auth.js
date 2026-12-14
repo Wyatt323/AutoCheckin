@@ -30,17 +30,29 @@ async function createUserAuth({dataDir, store = null, password = process.env.ADM
   const sessions = new Map(), failures = new Map();
   const historyFile = path.join(dataDir,'.login-history.json');
   let history = (store ? store.read('login-history') : fs.existsSync(historyFile) ? JSON.parse(fs.readFileSync(historyFile,'utf8')) : null) || {};
-  let auditQueue = Promise.resolve();
+  let auditWrite = null;
+  async function persistHistory() {
+    // At most one write in flight. If a slow store falls behind, the next
+    // snapshot already contains all retained entries, including newer ones.
+    let snapshot;
+    do {
+      snapshot = history;
+      try {
+        if (store) await store.write('login-history',snapshot);
+        else {
+          await fs.promises.writeFile(historyFile+'.tmp',JSON.stringify(snapshot),{mode:0o600});
+          await fs.promises.rename(historyFile+'.tmp',historyFile);
+        }
+      } catch { console.error('网页登录记录保存失败'); }
+    } while (snapshot !== history);
+    auditWrite = null;
+  }
   function recordLogin(req,id,success) {
     const entry = {at:now(),peer:req.socket.remoteAddress,device:String(req.headers['user-agent'] || '').slice(0,160),success};
-    auditQueue = auditQueue.then(async()=>{
-      const next = {...history,[id]:[entry,...(history[id] || [])].slice(0,20)};
-      for (const key of Object.keys(next)) if (key!=='admin' && !users.some(u=>u.id===key && !u.deletedAt)) delete next[key];
-      if (store) await store.write('login-history',next);
-      else {fs.writeFileSync(historyFile+'.tmp',JSON.stringify(next),{mode:0o600});fs.renameSync(historyFile+'.tmp',historyFile);}
-      history = next;
-    }).catch(()=>console.error('网页登录记录保存失败'));
-    return auditQueue;
+    const previous = Array.isArray(history[id]) ? history[id] : [];
+    history = {...history,[id]:[entry,...previous].slice(0,20)};
+    for (const key of Object.keys(history)) if (key!=='admin' && !users.some(u=>u.id===key && !u.deletedAt)) delete history[key];
+    if (!auditWrite) auditWrite = Promise.resolve().then(persistHistory);
   }
   async function initialPassword(input={}) {
     const value = input.initialPassword || DEFAULT_PASSWORD;
@@ -92,6 +104,7 @@ async function createUserAuth({dataDir, store = null, password = process.env.ADM
       return result;
     },
     identity,
+    flushLoginHistory: () => auditWrite || Promise.resolve(),
     mfa:admin.mfa,
     security(req,revoke=false) {
       const user = identity(req);
@@ -110,7 +123,7 @@ async function createUserAuth({dataDir, store = null, password = process.env.ADM
       const username = typeof input.username === 'string' ? input.username.trim() : administrator.username;
       if (username.toLowerCase() === administrator.username.toLowerCase()) {
         const result = admin.login(req,input,secure);
-        if ([200,401].includes(result.status)) await recordLogin(req,'admin',result.status===200);
+        if ([200,401].includes(result.status)) recordLogin(req,'admin',result.status===200);
         sessions.delete(token(req));
         return {...result,user:result.status === 200 ? administrator : undefined};
       }
@@ -120,17 +133,19 @@ async function createUserAuth({dataDir, store = null, password = process.env.ADM
       const user = users.find(user=>!user.deletedAt && user.username.toLowerCase() === username.toLowerCase());
       // Perform the same expensive check for unknown usernames.
       const valid = await matches(input.password, user || {salt:'unknown-user',hash:'00'.repeat(64)});
-      if (!user || !valid || user.temporaryUntil && user.temporaryUntil<=now() || !users.some(u=>u.id===user.id && u.version===user.version && !u.deletedAt)) {
-        if (user) await recordLogin(req,user.id,false);
+      const current = user && valid && users.some(u=>u.id===user.id && u.version===user.version && !u.deletedAt);
+      const expired = current && user.mustChangePassword && user.temporaryUntil && user.temporaryUntil <= now();
+      if (!current || expired) {
+        if (user) recordLogin(req,user.id,false);
         const entry = failures.get(ip) || {count:0,until:now()+900000}; entry.count++; failures.set(ip,entry);
-        return {status:401,error:'用户名或密码不正确，请重试。'};
+        return {status:401,error:expired ? '初始密码已过期，请联系管理员重置密码，并在 24 小时内登录。' : '用户名或密码不正确，请重试。'};
       }
       failures.delete(ip);
       admin.logout(req,secure); sessions.delete(token(req));
       if (sessions.size >= 256) sessions.delete(sessions.keys().next().value);
       const value = crypto.randomBytes(32).toString('base64url');
       sessions.set(value,{id:user.id,version:user.version,expires:now()+43200000});
-      await recordLogin(req,user.id,true);
+      recordLogin(req,user.id,true);
       return {status:200,cookie:cookie(value,secure,43200),user:publicUser(user)};
     },
     logout(req,secure) { sessions.delete(token(req)); admin.logout(req,secure); return cookie('',secure,0); },

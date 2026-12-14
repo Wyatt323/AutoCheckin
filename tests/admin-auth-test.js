@@ -112,6 +112,20 @@ const { createAdminAuth, requestSecurity } = require('../admin_auth');
       if (artifacts) await page.screenshot({ path: path.join(artifacts, 'admin-login-error.png'), fullPage: true });
       await page.setViewportSize({ width: 390, height: 844 }); assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       if (artifacts) await page.screenshot({ path: path.join(artifacts, 'admin-login-mobile.png'), fullPage: true });
+      // Simulate a reverse proxy that drops Set-Cookie on an otherwise valid login.
+      const loginURL = base + '/api/auth/login';
+      await page.route(loginURL, async route => {
+        const response = await route.fetch();
+        await page.context().clearCookies();
+        const headers = response.headers();
+        delete headers['set-cookie'];
+        await route.fulfill({status:response.status(),headers,body:await response.body()});
+      });
+      await page.fill('#admin-password','integration-secret');
+      await page.click('#auth-submit');
+      await page.locator('#auth-error').filter({hasText:'Cookie'}).waitFor({timeout:5000});
+      assert.equal(page.url(),base+'/login');
+      await page.unroute(loginURL);
       await page.fill('#admin-password', 'integration-secret'); await page.click('#auth-reveal'); assert.equal(await page.locator('#admin-password').getAttribute('type'), 'text'); await page.click('#auth-reveal');
       await page.click('#auth-submit'); await page.waitForURL(base + '/');
       // Mobile navigation is a closed drawer, including the logout action.
