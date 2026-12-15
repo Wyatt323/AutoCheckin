@@ -34,7 +34,9 @@ const PORT = Number(process.env.PORT || 8765);
 const MAX_BODY = 256 * 1024;
 const MAX_LINES = 800;
 function send(res, status, data) {
-  const body = JSON.stringify(data);
+  sendJsonText(res,status,JSON.stringify(data));
+}
+function sendJsonText(res, status, body) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
   res.end(body);
 }
@@ -164,30 +166,32 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
       : observed==='online' || confirmed || profile ? 'verified' : 'unverified';
     return {sessionReady:ready,sessionStatus,profile};
   }
+  function accountBots(config, user) {
+    const scope = ('bots' in user || 'bot_groups' in user) ? user : config;
+    const notes = user.bot_notes || config.bot_notes || {};
+    const bots = [];
+    const seen = new Set();
+    const add = (name, mode, command = '/sign') => {
+      name = String(name || '').trim();
+      const key = name.toLowerCase();
+      if (!name || seen.has(key)) return;
+      seen.add(key);
+      bots.push({ name, mode, command, note: String(notes[name] || '') });
+    };
+    (scope.bots || []).forEach(name => add(name, 'button'));
+    ((scope.bot_groups || {}).button || []).forEach(name => add(name, 'button'));
+    ((scope.bot_groups || {}).command || []).forEach(item => {
+      if (typeof item === 'string') add(item, 'command');
+      else {
+        (item.bots || []).forEach(name => add(name, 'command', item.command));
+        add(item.bot, 'command', item.command);
+      }
+    });
+    return bots;
+  }
   function viewConfig(config) {
     const telegram = config.telegram || {};
     const ai = config.ai || {};
-    const parseBots = (scope, notes) => {
-      const bots = [];
-      const seen = new Set();
-      const add = (name, mode, command = '/sign') => {
-        name = String(name || '').trim();
-        const key = name.toLowerCase();
-        if (!name || seen.has(key)) return;
-        seen.add(key);
-        bots.push({ name, mode, command, note: String(notes[name] || '') });
-      };
-      (scope.bots || []).forEach(name => add(name, 'button'));
-      ((scope.bot_groups || {}).button || []).forEach(name => add(name, 'button'));
-      ((scope.bot_groups || {}).command || []).forEach(item => {
-        if (typeof item === 'string') add(item, 'command');
-        else {
-          (item.bots || []).forEach(name => add(name, 'command', item.command));
-          add(item.bot, 'command', item.command);
-        }
-      });
-      return bots;
-    };
     return {
       telegram: { apiId: telegram.api_id || '', hasApiHash: Boolean(credentialText(telegram.api_hash)), useSystem:Boolean(prefix) || systemSettings.read().overrides?.telegram || telegram.use_system === true },
       useSystemAI:Boolean(prefix) || systemSettings.read().overrides?.ai || ai.use_system === true,
@@ -202,7 +206,7 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
         apiHashSource: credentialText(user.api_hash) ? 'account' : 'global',
         ...sessionView(user.session || user.name),
         dialogFolder: user.dialog_folder ?? telegram.dialog_folder ?? '',
-        bots: parseBots(('bots' in user || 'bot_groups' in user) ? user : config, user.bot_notes || config.bot_notes || {}).map(bot => ({ ...bot, schedule:user.bot_schedules?.[bot.name] || { enabled:false, time:'09:00' } })),
+        bots: accountBots(config, user).map(bot => ({ ...bot, schedule:user.bot_schedules?.[bot.name] || { enabled:false, time:'09:00' } })),
         discoveredBots: Object.values(readDiscovery(user.session || user.name)).sort((a,b) => String(a.bot).localeCompare(String(b.bot))),
         checkinRetry: user.checkin_retry || {mode:'limited',count:0,interval:30},
         checkinSchedules: Array.isArray(user.checkin_schedules) ? user.checkin_schedules : []
@@ -458,6 +462,52 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
       fs.writeFileSync(temp, JSON.stringify(original, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
       fs.renameSync(temp, CONFIG);
     }
+  }
+
+  // Apply a deletion to the saved document only. Unrelated draft fields and
+  // credentials never need to travel back through the browser.
+  function removeConfigItem(input, original) {
+    const users = original.telegram?.users || original.users || [];
+    const account = nonempty(input.account, '账号', 100);
+    const index = users.findIndex(u => (u.session || u.name) === account);
+    if (index < 0 || index !== input.sourceIndex) throw Error('账号已变更，请刷新后重试');
+    const user = users[index];
+    let restart = false;
+    if (input.kind === 'account') {
+      const rules = original.automations || {};
+      if (rules.redPackets?.some(r=>r.account===account && r.enabled!==false)) {
+        throw Error('此账号有已启用的红包监听，请先在插件中心停用对应规则。');
+      }
+      for (const field of ['schedules','forwards','forwardPins','redPackets']) {
+        if (!Array.isArray(rules[field])) continue;
+        if (rules[field].some(r=>r.account===account && r.enabled!==false)) restart = true;
+        rules[field] = rules[field].filter(r=>r.account!==account);
+      }
+      if (restart && rules.redPackets?.some(r=>r.enabled!==false)) {
+        throw Error('删除此账号的运行中规则会中断其他账号的红包监听，请先处理该账号的自动化规则。');
+      }
+      if (original.plugins?.zeroSpeakers) original.plugins.zeroSpeakers = original.plugins.zeroSpeakers.filter(r=>r.account!==account);
+      users.splice(index,1);
+    } else if (input.kind === 'bot') {
+      const name = nonempty(input.bot, 'Bot', 100);
+      const bots = accountBots(original, user);
+      const dialogFolder = user.dialog_folder ?? original.telegram?.dialog_folder;
+      const remaining = bots.filter(b=>b.name!==name);
+      if (remaining.length === bots.length) throw Error('Bot 已变更，请刷新后重试');
+      // Older accounts may inherit a shared list. Only materialize this account.
+      user.bots = [];
+      user.bot_groups = {
+        button:remaining.filter(b=>b.mode==='button').map(b=>b.name),
+        command:remaining.filter(b=>b.mode==='command').map(b=>({bot:b.name,command:b.command}))
+      };
+      user.bot_notes = {...(user.bot_notes || original.bot_notes)};
+      delete user.bot_notes[name];
+      if (user.bot_schedules) delete user.bot_schedules[name];
+      if (!remaining.length && !dialogFolder) {
+        for (const schedule of user.checkin_schedules || []) schedule.enabled = false;
+      }
+    } else throw Error('不支持的删除类型');
+    return {config:viewConfig(original),restart};
   }
 
   function configWithoutCheckinRetry(source) {
@@ -908,6 +958,13 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
           if (url.searchParams.get('config') !== '0') {
             const raw = readConfig();
             state.config = viewConfig(raw); state.configVersion = configVersion(raw);
+          } else if (req.headers['x-state-version']) {
+            // Compare the exact user-scoped payload, including worker status.
+            const body = JSON.stringify(state);
+            const version = createHash('sha256').update(body).digest('hex');
+            res.setHeader('X-State-Version',version);
+            if (version === req.headers['x-state-version']) return send(res,200,{unchanged:true});
+            return sendJsonText(res,200,body);
           }
           return send(res, 200, state);
         }
@@ -923,6 +980,21 @@ async function createWorkspace({dataDir, store, prefix = '', systemSettings, own
             await automation.restart();
             return send(res,200,{rule,configVersion:configVersion(),automation:automation.getState(),checkinScheduler:scheduler.getState()});
           } finally {editingConfig=false;if (!shuttingDown) automation.start();}
+        }
+        if (req.method === 'DELETE' && url.pathname === '/api/config') {
+          const input = await bodyJson(req);
+          if (busy() || login.active() || shuttingDown) throw Error('运行或登录期间不能删除配置，请稍后重试');
+          const original = readConfig();
+          if (req.headers['x-config-version'] !== configVersion(original)) {
+            return send(res,409,{error:'配置已更新，请刷新页面核对后再删除。'});
+          }
+          const {config,restart} = removeConfigItem(input,original);
+          editingConfig = true;
+          try {
+            if (restart) await automation.stop();
+            await persistConfig(original);
+          } finally { editingConfig=false; if (restart && !shuttingDown) automation.start(); }
+          return send(res,200,{config,configVersion:configVersion(original),automation:automation.getState(),checkinScheduler:scheduler.getState()});
         }
         if (req.method === 'POST' && url.pathname === '/api/config') {
           const input = await bodyJson(req);

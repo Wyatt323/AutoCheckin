@@ -26,6 +26,13 @@ const path = require('node:path');
       const json = body => route.fulfill({contentType:'application/json',body:JSON.stringify(body)});
       if (url.pathname === '/api/auth/status') return json({user:{id:'admin',username:'admin',role:'admin'}});
       if (url.pathname === '/api/state') return json(url.searchParams.get('config') === '0' ? status : {...status,config:stored});
+      if (url.pathname === '/api/config' && route.request().method()==='DELETE') {
+        const {account,sourceIndex}=route.request().postDataJSON();
+        assert.equal(stored.users[sourceIndex].session,account);
+        stored.users.splice(sourceIndex,1);
+        stored.users.forEach((u,i)=>u.sourceIndex=i);
+        return json({...status,config:stored});
+      }
       if (url.pathname === '/api/config') {
         stored = route.request().postDataJSON();saves.push(structuredClone(stored));return json({...status,config:stored});
       }
@@ -177,14 +184,21 @@ const path = require('node:path');
     await page.selectOption('#checkin-account-choice','1');
     await page.locator('#checkin-account-settings').click();
     await page.evaluate(() => openAccount(0));
-    await page.locator('[data-delete="user"]').click();
+    const deleteAccount=async()=>{
+      await page.locator('[data-delete="user"]').click();
+      await page.locator('.ui-confirm-dialog[open]').getByRole('button',{name:'确认删除'}).click();
+      await page.locator('#account-editor .account-card').waitFor({state:'detached'});
+    };
+    await deleteAccount();
+    assert.equal(stored.users.length,1);assert.equal(stored.users[0].session,'second');
     await page.locator('[data-view="features"]').click();
     assert.equal(await page.locator('[data-dialog-folder]').inputValue(),'saved-folder');
     await page.locator('#checkin-plugin-editor .save-btn').click();
     assert.equal(stored.users.length,1);assert.equal(stored.users[0].session,'second');
     // An empty workspace offers account setup and cannot start an empty batch.
     await page.locator('#checkin-account-settings').click();
-    await page.locator('[data-delete="user"]').click();
+    await deleteAccount();
+    assert.equal(stored.users.length,0);
     await page.locator('[data-view="features"]').click();
     await page.locator('#checkin-no-accounts').waitFor();
     assert.ok(await page.locator('#checkin-run-all').isDisabled());

@@ -2,6 +2,14 @@
 (() => {
   const expanded = new Map();
   let sequence = 0;
+  const pendingLists = new Set();
+  function scheduleTools(list) {
+    if (!pendingLists.size) queueMicrotask(() => {
+      for (const parent of pendingLists) if (parent.isConnected) updateTools(parent);
+      pendingLists.clear();
+    });
+    pendingLists.add(list);
+  }
 
   function updateTools(list) {
     const cards = [...list.children].filter(child => child.matches('[data-rule-key]'));
@@ -89,7 +97,7 @@
     const caption = card.querySelector('[data-rule-summary]');
     if (caption.textContent !== summary) caption.textContent = summary;
     caption.title = summary;
-    if (fresh) updateTools(card.parentElement);
+    if (fresh) scheduleTools(card.parentElement);
   }
 
   function changed(card) {

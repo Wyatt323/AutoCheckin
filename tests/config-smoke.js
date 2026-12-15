@@ -204,6 +204,17 @@ async function main() {
     const history=JSON.parse(fs.readFileSync(path.join(directory,'logs/run-history.json'),'utf8'));
     assert.equal(history.records.find(run=>run.id===scheduled.id)?.ruleId,plan.id,'scheduled rule ID persists with history');
     assert.equal(history.records.find(run=>run.id===scheduled.id)?.state,'completed');
+    const shared = {telegram:{users:[{session:'one'},{session:'two'}]},
+      bot_groups:{button:['@shared_bot'],command:[{bots:['@another_bot'],command:'/checkin'}]}};
+    fs.writeFileSync(path.join(directory,'config.json'),JSON.stringify(shared));
+    const beforeDelete = await (await fetch(base+'/api/state')).json();
+    const removeShared = () => fetch(base+'/api/config',{method:'DELETE',headers:{'X-Config-Version':beforeDelete.configVersion},
+      body:JSON.stringify({kind:'bot',account:'one',sourceIndex:0,bot:'@shared_bot'})});
+    assert.equal((await removeShared()).status,200);
+    assert.equal((await removeShared()).status,409,'stale delete rejected');
+    const afterDelete = await (await fetch(base+'/api/state')).json();
+    assert.deepEqual(afterDelete.config.users[0].bots.map(bot=>[bot.name,bot.command]),[['@another_bot','/checkin']]);
+    assert.deepEqual(afterDelete.config.users[1],beforeDelete.config.users[1]);
     console.log('配置检查通过：旧配置迁移、五类规则独立保存/删除、密钥保留、失败不改数据、签到计划日志归属');
   } finally {
     child?.kill();

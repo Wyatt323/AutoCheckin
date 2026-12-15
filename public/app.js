@@ -109,6 +109,7 @@ function toast(message, error = false) {
   toast.timer = setTimeout(() => { el.className = 'toast'; }, 3600);
 }
 
+let stateVersion = 'initial', stateEpoch = 0;
 async function api(url, options = {}) {
   const writesConfig = ['/api/config','/api/rules'].includes(url) && options.method;
   if (writesConfig && configVersion) options.headers = {...options.headers, 'X-Config-Version':configVersion};
@@ -121,6 +122,8 @@ async function api(url, options = {}) {
   const data = await response.json();
   if (data.mustChangePassword) { location.replace('/password'); throw new Error('请先修改密码'); }
   if (!response.ok) throw new Error(data.error || '请求失败');
+  if (options.method && options.method !== 'GET') { stateEpoch++; stateVersion = 'initial'; }
+  if (url === '/api/state?config=0') data.stateVersion = response.headers.get('X-State-Version');
   if (writesConfig && data.configVersion) configVersion = data.configVersion;
   return data;
 }
@@ -308,8 +311,6 @@ function renderConfig() {
     fields.querySelector('[data-field="apiHash"]').addEventListener('input', () => { user.clearApiHash = false; updateCredentials(); });
     controls.querySelector('[data-clear-api-hash]').addEventListener('click', () => { user.clearApiHash = true; fields.querySelector('[data-field="apiHash"]').value = ''; fields.querySelector('[data-field="apiHash"]').placeholder = '保存后继承全局 Hash'; updateCredentials(); });
     updateCredentials();
-    const deleteAccount = $('#account-editor [data-delete="user"]');
-    deleteAccount.disabled = false;
     showAccountSection(accountSection);
   }
   renderAutomation();
@@ -343,10 +344,10 @@ function checkinSettingsSignature(user) {
   });
 }
 
-function rememberSavedCheckinSettings() {
-  savedCheckinSettings = new Map(config.users.map(user => [user.session, checkinSettingsSignature(user)]));
-  savedRuleSettings = new Map(allRuleContexts().map(context => [context.key, ruleSignature(context.rule)]));
-  if(typeof rememberSavedCleanupSettings === 'function')rememberSavedCleanupSettings();
+function rememberSavedCheckinSettings(source = config) {
+  savedCheckinSettings = new Map(source.users.map(user => [user.session, checkinSettingsSignature(user)]));
+  savedRuleSettings = new Map(allRuleContexts(source).map(context => [context.key, ruleSignature(context.rule)]));
+  if(typeof rememberSavedCleanupSettings === 'function')rememberSavedCleanupSettings(source);
 }
 
 function accountCheckinStatus(user) {
@@ -385,15 +386,16 @@ function ruleTimeSummary(rule) {
     : `每天 ${rule.time || '待设置时间'}`;
 }
 
-function refreshRuleCards() {
+function refreshRuleCards(target = null) {
   if (!config) return;
+  const cards = selector => target ? (target.matches(selector) ? [target] : []) : $$(selector);
   const peerLabel = (account, value) => peerNames.get(peerKey(account, value || ''))?.title || value || '待设置';
-  $$('#schedule-list [data-auto-kind="schedules"]').forEach(card => {
+  cards('#schedule-list [data-auto-kind="schedules"]').forEach(card => {
     const rule = config.automations.schedules[Number(card.dataset.index)];
     if (rule) RuleCards.enhance(card, {key:`message:${rule.id}`,title:rule.name?.trim() || `定时消息 ${Number(card.dataset.index) + 1}`,
       summary:`${accountLabel(rule.account)} · ${peerLabel(rule.account, rule.target)} · ${ruleTimeSummary(rule)}（北京时间）`});
   });
-  $$('#checkin-config-editor [data-checkin-index]').forEach(card => {
+  cards('#checkin-config-editor [data-checkin-index]').forEach(card => {
     const user = config.users[Number(card.closest('[data-checkin-account]').dataset.checkinAccount)];
     const rule = user?.checkinSchedules[Number(card.dataset.checkinIndex)];
     if (rule) RuleCards.enhance(card, {key:`checkin:${user.session}:${rule.id}`,title:`签到任务 ${Number(card.dataset.checkinIndex) + 1}`,
@@ -404,7 +406,7 @@ function refreshRuleCards() {
     ['[data-cleanup-rule]', 'cleanupRule', config.plugins?.zeroSpeakers || [], 'cleanup', '清理规则'],
     ['[data-red-packet-rule]', 'redPacketRule', config.automations.redPackets || [], 'packet', '红包规则']
   ];
-  for (const [selector, attribute, rules, kind, label] of groups) $$(selector).forEach(card => {
+  for (const [selector, attribute, rules, kind, label] of groups) cards(selector).forEach(card => {
     const index = rules.findIndex(rule => rule.id === card.dataset[attribute]), rule = rules[index];
     if (!rule) return;
     const detail = kind === 'forward'
@@ -413,6 +415,7 @@ function refreshRuleCards() {
       : `${rule.groups?.filter(Boolean).length || 0} 个群组 · ${(rule.groups || []).filter(Boolean).slice(0,2).map(value => peerLabel(rule.account,value)).join('、') || '待设置群组'} · ${rule.botUsername || '/red 自动领取'}`;
     RuleCards.enhance(card, {key:`${kind}:${rule.id}`,title:rule.name || `${label} ${index + 1}`,summary:`${accountLabel(rule.account)} · ${detail}`});
   });
+  if (target) return renderRuleActions(target);
   const sortableRules=(list,scope,selector)=>SortableLists.mount(list,{scope,selector,key:card=>card.dataset.ruleKey,label:card=>card.querySelector('[data-rule-title]')?.textContent || '规则',handleTarget:card=>card.querySelector('.automation-card-head,.checkin-rule-head')});
   if(config.users[selectedAccountIndex])sortableRules($('#schedule-list'),`message:${config.users[selectedAccountIndex].session}`,'[data-auto-kind="schedules"]');
   $$('#checkin-config-editor [data-checkin-account]').forEach(editor=>{
@@ -450,10 +453,12 @@ function ruleSignature(rule) {
 function ruleContext(card) { return allRuleContexts().find(context => context.key === card?.dataset.ruleKey); }
 function savedRuleEnabled(key) { const saved=savedRuleSettings.get(key);return saved ? JSON.parse(saved).enabled !== false : undefined; }
 function ruleEnabledInput(card) { return card.querySelector('.automation-card-head input[data-field="enabled"],.checkin-rule-head input[data-field="enabled"],[data-feature-field="enabled"],[data-red-packet-field="enabled"]'); }
-function renderRuleActions() {
+function renderRuleActions(target = null) {
   const blocked = savingConfig || runBusy() || (typeof loginState !== 'undefined' && loginState?.active);
+  const cards = target ? [target] : $$('[data-rule-key]');
+  if (!cards.length) return;
   const contexts = new Map(allRuleContexts().map(context => [context.key,context]));
-  $$('[data-rule-key]').forEach(card => {
+  cards.forEach(card => {
     const context = contexts.get(card.dataset.ruleKey);if (!context) return;
     const dirty = savedRuleSettings.get(context.key) !== ruleSignature(context.rule);
     const label = togglingRuleKey === context.key ? context.rule.enabled === false ? '正在关闭…' : '正在启用…' : savingRuleKey === context.key ? '正在保存…' : dirty ? '未保存修改' : '已保存';
@@ -472,7 +477,7 @@ async function toggleRuleEnabled(card, input) {
   const previous=savedRuleEnabled(context.key),enabled=input.checked;
   if(previous===undefined){refreshRuleCards();return;}
   if(savingConfig){input.checked=previous;context.rule.enabled=previous;return;}
-  savingConfig=true;togglingRuleKey=context.key;renderRun();renderRuleActions();
+  savingConfig=true;togglingRuleKey=context.key;renderRun();
   try {
     const data=await api('/api/rules',{method:'PATCH',body:JSON.stringify({kind:context.kind,id:context.id,account:context.account,enabled})});
     readEditors();
@@ -528,7 +533,7 @@ async function saveRuleConfig(card) {
   readEditors();
   const context = ruleContext(card);if (!context) return false;
   const snapshot = structuredClone(context.rule);
-  savingConfig = true;savingRuleKey = context.key;renderRun();renderRuleActions();
+  savingConfig = true;savingRuleKey = context.key;renderRun();
   try {
     const data = await api('/api/rules',{method:'POST',body:JSON.stringify({kind:context.kind,id:context.id,account:context.account,rule:snapshot})});
     readEditors();
@@ -542,14 +547,14 @@ async function saveRuleConfig(card) {
     toast(changed ? '规则已保存，后续修改尚未保存' : '规则已保存');
     return true;
   } catch (error) {toast(error.message,true);return false;}
-  finally {savingConfig=false;savingRuleKey=null;renderRun();renderRuleActions();}
+  finally {savingConfig=false;savingRuleKey=null;renderRun();}
 }
 async function deleteRuleConfig(card) {
   if (savingConfig) return;
   readEditors();const context=ruleContext(card);if (!context) return;
   if (!await UIControls.confirm({title:'删除规则',message:'确定删除此规则？已保存的规则会立即移除，历史日志仍会保留。',confirmText:'删除规则'})) return;
   if (savingConfig) return;
-  savingConfig=true;renderRun();renderRuleActions();
+  savingConfig=true;renderRun();
   try {
     if (savedRuleSettings.has(context.key)) {
       const data=await api('/api/rules',{method:'DELETE',body:JSON.stringify({kind:context.kind,id:context.id,account:context.account})});
@@ -561,7 +566,7 @@ async function deleteRuleConfig(card) {
     rememberSavedRule(context,null);RuleCards.collapse(context.key);
     renderConfig();renderAutomationState();renderCheckinStatus();toast('规则已删除');
   }catch(error){toast(error.message,true);}
-  finally{savingConfig=false;renderRun();renderRuleActions();}
+  finally{savingConfig=false;renderRun();}
 }
 document.addEventListener('click',event=>{
   const action=event.target.closest('[data-rule-save],[data-rule-logs]');if(!action)return;
@@ -581,7 +586,7 @@ for (const type of ['input','change']) document.addEventListener(type, event => 
   readEditors();
   const card=event.target.closest('.rule-card');
   if(type==='change' && event.target===ruleEnabledInput(card)){toggleRuleEnabled(card,event.target);return;}
-  refreshRuleCards();
+  refreshRuleCards(card);
 });
 
 function renderAutomation() {
@@ -644,7 +649,6 @@ async function resolvePeerNames() {
   } finally {
     peerLookupRunning = false;
     while (peerNames.size > 400) peerNames.delete(peerNames.keys().next().value);
-    paintPeerNames();
     schedulePeerLookup();
   }
 }
@@ -828,10 +832,8 @@ function prepareSave() {
     }
   }
   return {payload, apply(server) {
-    const drafts = config;
-    config = server; committedConfig = structuredClone(server);
-    rememberSavedCheckinSettings();
-    config = drafts;
+    committedConfig = structuredClone(server);
+    rememberSavedCheckinSettings(committedConfig);
     config.system = server.system;
     if (!account && !messages && !checkin) config.systemProviderId = server.systemProviderId;
     for (const [i,draft] of sourceUsers.entries()) {
@@ -845,6 +847,80 @@ function prepareSave() {
       config.automations.schedules = config.automations.schedules.map(r=>r.account===selected.session ? normalized.get(r.id) || r : r);
     }
   }};
+}
+
+function removeAccountDraft(index, saved) {
+  const draft = config.users[index];
+  // A rule may have an unsaved change of owner. Remove saved dependencies
+  // by ID, and discard new rules belonging to the deleted draft.
+  for (const [section,fields] of [['automations',['schedules','forwards','forwardPins','redPackets']],['plugins',['zeroSpeakers']]]) {
+    for (const field of fields) {
+      if (!config[section]?.[field]) continue;
+      const owners = new Map((committedConfig[section]?.[field] || []).map(rule=>[rule.id,rule.account]));
+      config[section][field] = config[section][field].filter(rule=>{
+        if (saved && owners.get(rule.id)===saved.session) return false;
+        if (rule.account===draft.session && !config.users.some(u=>u!==draft && u.session===draft.session)) {
+          if (!owners.has(rule.id)) return false;
+          rule.account=owners.get(rule.id);
+        }
+        return true;
+      });
+    }
+  }
+  config.users.splice(index,1);
+  if (saved) for (const u of config.users) if (u.sourceIndex>saved.sourceIndex) u.sourceIndex--;
+  if (checkinAccountIndex===index) checkinAccountIndex=null;
+  else if (checkinAccountIndex>index) checkinAccountIndex--;
+  selectedAccountIndex=null;
+  $('#breadcrumb').textContent='账号管理';
+}
+
+async function deleteConfigItem(button) {
+  if (savingConfig) return;
+  readEditors();
+  const bot = button.dataset.delete === 'bot';
+  const index = Number(bot ? button.dataset.accountIndex : button.dataset.index);
+  const user = config.users[index], row = Number(button.dataset.index);
+  if (!user || (bot && !user.bots[row])) return;
+  // Sorting changes only DOM order. The original source indexes still identify
+  // saved rows even when the name or Session is being edited.
+  const owner = user.sourceIndex>=0 ? committedConfig.users[user.sourceIndex] : null;
+  const saved = bot ? owner?.bots[row] : owner;
+  const label = bot ? 'Bot' : '账号';
+  const name = bot ? saved?.name || user.bots[row].name || '未命名 Bot' : owner?.session || user.session || user.name || '未命名账号';
+  const last = bot && saved && owner.bots.length===1 && !owner.dialogFolder;
+  const detail = !saved ? '仅移除这条未保存的草稿。' : bot
+    ? '同时删除该 Bot 的备注和独立定时。' + (last && (owner.checkinSchedules || []).some(s=>s.enabled!==false) ? '这是最后一个 Bot，账号签到计划将停用并保留。' : '')
+    : '将同时移除该账号的 Bot、签到计划、定时消息和全部关联插件规则。保留本地 Session 和历史日志。';
+  if (!await UIControls.confirm({title:'删除'+label,message:'确定删除「'+name+'」？'+detail,confirmText:'确认删除'})) return;
+  if (savingConfig || config.users[index]!==user || !button.isConnected) return;
+  const pane = $('.view.active');
+  savingConfig=true;
+  pane.inert=true;
+  try {
+    let data;
+    if (saved) {
+      const body={kind:bot?'bot':'account',account:owner.session,sourceIndex:owner.sourceIndex,bot:bot?saved.name:undefined};
+      data=await api('/api/config',{method:'DELETE',body:JSON.stringify(body)});
+    }
+    if (bot) {
+      user.bots.splice(row,1);
+      if (last) {
+        const ids = new Set((owner.checkinSchedules || []).map(rule=>rule.id));
+        for (const rule of user.checkinSchedules || []) if (ids.has(rule.id)) rule.enabled=false;
+      }
+    } else removeAccountDraft(index,owner);
+    if (data) {
+      committedConfig=data.config;
+      rememberSavedCheckinSettings(committedConfig);
+      automationState=data.automation;
+      checkinSchedulerState=data.checkinScheduler;
+    }
+    renderConfig();
+    renderAutomationState();
+    toast(saved ? label+' 已删除' : '已移除草稿');
+  } catch (error) {toast(error.message,true);}
+  finally {pane.inert=false;savingConfig=false;renderRun();}
 }
 
 async function saveConfig() {
@@ -873,7 +949,6 @@ async function saveConfig() {
     savingConfig = false;
     $$('.save-btn').forEach(button => { button.disabled = runBusy() || (typeof loginState !== 'undefined' && loginState?.active); });
     renderRun();
-    renderRuleActions();
   }
 }
 
@@ -919,16 +994,24 @@ async function poll() {
   if (pollPending) return;
   pollPending = true;
   try {
-    const data = await api('/api/state?config=0');
-    receiveRunState(data);
-    automationState = data.automation;
-    checkinSchedulerState = data.checkinScheduler;
-    pythonVersion = data.python;
-    if (typeof renderWebUser === 'function' && data.user) renderWebUser(data.user);
-    renderRun();
-    renderAutomationState();
-    renderCheckinStatus();
-    window.refreshDashboard?.();
+    const epoch = stateEpoch;
+    const data = await api('/api/state?config=0', {headers:{'X-State-Version':stateVersion}});
+    if (epoch !== stateEpoch) return;
+    if (data.unchanged) {
+      // History has its own cursor and can change independently of the run.
+      if (typeof refreshRunLogs === 'function') refreshRunLogs();
+    } else {
+      receiveRunState(data);
+      automationState = data.automation;
+      checkinSchedulerState = data.checkinScheduler;
+      pythonVersion = data.python;
+      if (typeof renderWebUser === 'function' && data.user) renderWebUser(data.user);
+      renderRun();
+      renderAutomationState();
+      renderCheckinStatus();
+      stateVersion = data.stateVersion || 'initial';
+    }
+    window.refreshDashboard?.(false, true);
     const connection = $('.connection');
     if (connection) { connection.classList.remove('offline'); connection.title = '服务连接正常'; }
     const connectionLabel = $('#connection-label');
@@ -968,25 +1051,8 @@ document.addEventListener('click', event => {
   const del = event.target.closest('[data-delete]');
   if (del) {
     if (['schedule','checkin'].includes(del.dataset.delete)) {deleteRuleConfig(del.closest('[data-rule-key]'));return;}
-    readEditors();
-    const field = ({ user:'users' })[del.dataset.delete];
-    if (del.dataset.delete === 'bot') config.users[Number(del.dataset.accountIndex)].bots.splice(Number(del.dataset.index), 1);
-    else if (field) {
-      if (field === 'users') {
-        const session = config.users[Number(del.dataset.index)].session;
-        config.automations.schedules = config.automations.schedules.filter(item => item.account !== session);
-        config.automations.forwards = config.automations.forwards.filter(item => item.account !== session);
-        config.automations.forwardPins = (config.automations.forwardPins || []).filter(item => item.account !== session);
-        config.automations.redPackets = (config.automations.redPackets || []).filter(item => item.account !== session);
-        if(config.plugins)config.plugins.zeroSpeakers=(config.plugins.zeroSpeakers || []).filter(item=>item.account!==session);
-        const removedIndex = Number(del.dataset.index);
-        if (checkinAccountIndex === removedIndex) checkinAccountIndex = null;
-        else if (checkinAccountIndex > removedIndex) checkinAccountIndex--;
-        selectedAccountIndex = null;
-      }
-      config[field].splice(Number(del.dataset.index), 1);
-    }
-    renderConfig();
+    deleteConfigItem(del);
+    return;
   }
   const addBot = event.target.closest('[data-add-bot]');
   if (addBot) {

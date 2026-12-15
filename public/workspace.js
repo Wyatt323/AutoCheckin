@@ -56,9 +56,9 @@
     $('#daily-count').textContent=`${items.length} 项`;
     $('#daily-timeline').innerHTML=items.map(item=>`<div class="daily-row"><time>${escapeHtml(item.time)}</time><strong>${escapeHtml(item.label)}</strong><span>${escapeHtml(item.account)}</span><b class="status-badge ${item.state==='已完成'?'status-success':item.state==='运行失败'?'status-danger':'status-neutral'}">${escapeHtml(item.state)}</b></div>`).join('') || '<p>今天还没有已启用的签到或定时消息。</p>';
   }
-  window.refreshDashboard=async (force=false)=>{
+  window.refreshDashboard=async (force=false, tickOnly=false)=>{
     if(!config || document.hidden || !['accounts','overview'].includes(currentView))return;
-    filterAccounts();if(currentView==='overview')renderTimeline();
+    if(!tickOnly){filterAccounts();if(currentView==='overview')renderTimeline();}
     if(loading || !force && Date.now()-lastFetch<30000)return;
     loading=true;lastFetch=Date.now();
     try {timeline=await api('/api/timeline');renderTimeline();filterAccounts();}catch { $('#daily-count').textContent='状态获取失败'; }

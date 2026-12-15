@@ -7,8 +7,8 @@ let checkinSection = 'bots';
 let cleanupRuns = [], cleanupStarting = new Set();
 let savedCleanupRules = new Map();
 const cleanupSignature = rule => JSON.stringify([rule.name || '',rule.account || '',rule.group || '']);
-function rememberSavedCleanupSettings() {
-  savedCleanupRules = new Map(cleanupRules().map(rule=>[rule.id,cleanupSignature(rule)]));
+function rememberSavedCleanupSettings(source = config) {
+  savedCleanupRules = new Map((source.plugins?.zeroSpeakers || []).map(rule=>[rule.id,cleanupSignature(rule)]));
 }
 let featureLookupTimer = null, featureLookupRunning = false;
 const featureRules = () => config?.automations?.forwardPins || [];
@@ -69,7 +69,7 @@ function renderFeatureCenter() {
   $('#add-forward-pin').disabled = !config.users.length;
   renderCleanupCenter();
   renderRedPacketCenter();
-  $('#forward-pin-rules').innerHTML = rules.length ? rules.map((rule, index) => `
+  $('#forward-pin-rules').innerHTML = !featureEditorOpen ? '' : rules.length ? rules.map((rule, index) => `
     <article class="automation-card feature-rule" data-feature-rule="${escapeHtml(rule.id)}">
       <div class="automation-card-head"><div class="automation-card-symbol">${lineIcon('forward')}</div><div><strong>${escapeHtml(rule.name || `规则 ${index + 1}`)}</strong><small>${(rule.sources || []).length} 个监听来源 · ${rule.keywords?.length ? `${rule.keywords.length} 个关键词` : '全部新消息'}</small></div><div class="automation-card-actions"><label class="auto-switch"><input type="checkbox" data-feature-field="enabled" ${rule.enabled !== false ? 'checked' : ''}><i></i>启用规则</label><button class="delete-btn" type="button" data-feature-remove>删除规则</button></div></div>
       <div class="auto-field-grid">
@@ -244,7 +244,7 @@ async function resolveFeaturePeers() {
   } finally {
     featureLookupRunning = false;
     while (peerNames.size > 400) peerNames.delete(peerNames.keys().next().value);
-    paintFeaturePeerNames();scheduleFeatureLookup();
+    scheduleFeatureLookup();
   }
 }
 
@@ -297,6 +297,7 @@ function renderCleanupCenter() {
   $('#zero-speakers-editor').hidden=!cleanupEditorOpen;
   $('#zero-speakers-count').textContent=cleanupRules().length ? `${cleanupRules().length} 条规则 · 手动启动` : '尚无规则';
   $('#add-zero-speakers').disabled=!config.users.length;
+  if (!cleanupEditorOpen) { $('#zero-speakers-rules').replaceChildren(); return; }
   $('#zero-speakers-rules').innerHTML=cleanupRules().map((rule,index)=>`<article class="automation-card feature-rule" data-cleanup-rule="${escapeHtml(rule.id)}"><div class="automation-card-head"><div class="automation-card-symbol">${lineIcon('account')}</div><div><strong>${escapeHtml(rule.name || `清理规则 ${index+1}`)}</strong><small>检测 → Excel 报告 → 群内确认 → 清理</small></div><div class="automation-card-actions"><button class="delete-btn" type="button" data-cleanup-remove>删除规则</button></div></div><div class="auto-field-grid"><label class="auto-field"><span>规则名称</span><input data-cleanup-field="name" value="${escapeHtml(rule.name || '')}" maxlength="80" placeholder="例如 交流群成员清理"></label><label class="auto-field"><span>执行 TG 账号</span>${cleanupAccountSelect(rule)}</label><label class="auto-field wide"><span>目标群组</span>${featurePeerInput(rule.group,'目标群组','data-cleanup-field="group"')}<small>支持普通群组和超级群组。请使用有移除成员权限的管理员账号。</small></label></div><div class="cleanup-rule-runtime" data-cleanup-runtime></div><div class="cleanup-rule-actions"><button class="primary-btn" type="button" data-cleanup-run>启动检测</button><button class="outline-btn" type="button" data-cleanup-stop hidden>停止任务</button><a class="outline-btn" data-cleanup-report hidden>下载 Excel</a></div></article>`).join('') || `<div class="automation-empty">${config.users.length ? '点击“添加规则”，选择账号与需要检测的群组。' : '请先添加并登录 Telegram 账号。'}</div>`;
   renderCleanupStatus();
 }
@@ -357,6 +358,7 @@ function renderRedPacketCenter() {
   const rules = redPacketRules();
   $('#red-packet-count').textContent = rules.length ? `${rules.length} 条规则 · ${rules.filter(rule => rule.enabled !== false).length} 条启用` : '尚无规则';
   $('#add-red-packet').disabled = !config.users.length;
+  if (!redPacketEditorOpen) { $('#red-packet-rules').replaceChildren(); return; }
   $('#red-packet-rules').innerHTML = rules.map((rule,index) => `
     <article class="automation-card feature-rule" data-red-packet-rule="${escapeHtml(rule.id)}">
       <div class="automation-card-head"><div class="automation-card-symbol">${lineIcon('gift')}</div><div><strong>${escapeHtml(rule.name || `红包规则 ${index+1}`)}</strong><small>${rule.groups?.length || 0} 个监听群组 · /red 自动领取</small></div><div class="automation-card-actions"><label class="auto-switch"><input type="checkbox" data-red-packet-field="enabled" ${rule.enabled !== false ? 'checked' : ''}><i></i>启用规则</label><button class="delete-btn" type="button" data-red-packet-remove>删除规则</button></div></div>
